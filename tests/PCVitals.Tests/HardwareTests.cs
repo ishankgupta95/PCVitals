@@ -18,6 +18,29 @@ public class HardwareTests
     [InlineData("Samsung SSD 980 1TB", "Samsung SSD 980 1TB")]
     public void Short_names(string full, string expected) => Assert.Equal(expected, HardwareService.ShortName(full));
 
+    [Theory]
+    [InlineData("Core #1", true)]             // Ryzen
+    [InlineData("CPU Core #12", true)]        // Intel, older AMD
+    [InlineData("P-Core #1", true)]           // Intel hybrid
+    [InlineData("E-Core #16", true)]
+    [InlineData("CPU Core", true)]            // single core
+    [InlineData("Core #1 (Effective)", false)]
+    [InlineData("Cores (Average)", false)]
+    [InlineData("Bus Speed", false)]
+    public void Core_clocks_are_recognised_on_every_cpu(string sensor, bool expected) => Assert.Equal(expected, HardwareService.IsCoreClock(sensor));
+
+    [Theory]
+    [InlineData("CPU Core #1", "CPU Core #2")]
+    [InlineData("P-Core #1", "E-Core #1")]
+    public void Intel_cpu_clock_is_the_average_of_its_cores(string first, string second)
+    {
+        SensorReading Clock(int i, string name, float mhz) => new($"/intelcpu/0/clock/{i}", name, SensorType.Clock, mhz, mhz, mhz);
+        var cpu = new HardwareReading("/intelcpu/0", "Intel Core i9-9900K", HardwareType.Cpu,
+                                      new[] { Clock(0, "Bus Speed", 100), Clock(1, first, 4800), Clock(2, second, 4000) });
+        var summary = HardwareService.Summarize(new[] { cpu }, null, new Dictionary<string, DriveDetails>(), new Dictionary<string, bool?>(), new HashSet<string>());
+        Assert.Equal(4400, summary.CpuClock);
+    }
+
     static HardwareReading Gpu(HardwareType type, string name, float? vramMb = null) => new(
         "/gpu/0", name, type,
         vramMb is { } v ? new[] { new SensorReading("/gpu/0/smalldata/0", "GPU Memory Total", SensorType.SmallData, v, v, v) } : Array.Empty<SensorReading>());

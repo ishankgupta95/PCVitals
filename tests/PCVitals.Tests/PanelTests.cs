@@ -101,6 +101,20 @@ public sealed class PanelTests : IDisposable
     }
 
     [Theory]
+    [InlineData("full")]
+    [InlineData("case-full")]
+    public void The_gpu_clock_stays_in_its_place_when_the_cpu_clock_cannot_be_read(string id)
+    {
+        var known = Snap(full: true);
+        var unknown = known with { Summary = new Summary { CpuName = "Genuine Intel 0000", CpuTemp = 44, CpuFanRpm = 900, ChipsetTemp = 45, NetDown = 1, NetUp = 1, RamTotalGb = 32,
+                                                           Gpus = known.Summary.Gpus, Gpu = known.Summary.Gpu, SecondGpu = known.Summary.SecondGpu, Disks = known.Summary.Disks } };
+        static (int, int) At(PanelLayout l, string source) => l.Tiles.Where(t => t.Source == source).Select(t => (t.Column, t.Row)).Single();
+        var (a, b) = (PanelPresets.Build(id, known), PanelPresets.Build(id, unknown));
+        Assert.Equal(At(a, "gpuclock"), At(b, "gpuclock"));
+        Assert.Equal(At(a, "cpuclock"), At(b, "cpuclock"));
+    }
+
+    [Theory]
     [InlineData("case-glance", true, false)]
     [InlineData("case-glance", false, false)]
     [InlineData("case-dashboard", true, true)]

@@ -1245,9 +1245,43 @@ sealed class SettingsForm : Form
         }
         p.Controls.Add(row);
 
+        p.Controls.Add(Section("Dashboard and hover card text"));
+        p.Controls.Add(new Card("Text size", "Rows, tiles and columns grow with the text. The taskbar strip has its own size, on the Taskbar page.",
+                                Combo(DashText.Scales.Select(s => s == 100 ? "100% (normal)" : s + "%").ToArray(),
+                                      Math.Max(0, Array.IndexOf(DashText.Scales, _s.DashboardTextScale)), 160, i => _s.DashboardTextScale = DashText.Scales[i]), "\uE8E9"));
+        p.Controls.Add(new Card("Font", "Any font installed on this PC.", DashboardFontSetting(), "\uE8D2"));
+        p.Controls.Add(new Card("Main text colour", "Values and headings. Temperatures still turn amber and red when hot. A colour that can't be read on the current theme is ignored.",
+                                ColorSetting(_s.DashboardTextColor, () => Theme.Text, c => _s.DashboardTextColor = c), "\uE8D3"));
+        p.Controls.Add(new Card("Secondary text colour", "Labels, captions and sensor names. Pick a brighter one if they are hard to read.",
+                                ColorSetting(_s.DashboardDimTextColor, () => Theme.TextDim, c => _s.DashboardDimTextColor = c), "\uE8D3"));
+
         p.Controls.Add(Section("Units"));
         p.Controls.Add(new Card("Temperature unit", null,
                                 Combo(new[] { "Celsius (°C)", "Fahrenheit (°F)" }, _s.Fahrenheit ? 1 : 0, 180, i => _s.Fahrenheit = i == 1), ""));
+    }
+
+    /// <summary>A button showing the current font that opens the font chooser, and one that goes back to the default.</summary>
+    AccessoryRow DashboardFontSetting()
+    {
+        const string Default = "Segoe UI";
+        string Current() => string.IsNullOrWhiteSpace(_s.DashboardFont) ? Default : _s.DashboardFont;
+        PillButton choose = null!;
+        void Set(string font)
+        {
+            _s.DashboardFont = font == Default ? "" : font;
+            choose.Text = Current();
+            choose.AccessibleName = $"Choose a font, now {Current()}";
+            choose.Invalidate();
+            Changed();
+        }
+        choose = new PillButton(Current(), () =>
+        {
+            using var dialog = new FontDialog { ShowEffects = false, ShowColor = false, FontMustExist = true };
+            try { dialog.Font = new Font(Current(), 12f); }
+            catch (ArgumentException) { }
+            if (dialog.ShowDialog(this) == DialogResult.OK) Set(dialog.Font.FontFamily.Name);
+        }, 200) { AccessibleName = $"Choose a font, now {Current()}" };
+        return new AccessoryRow(choose, new PillButton("Default", () => Set(Default)) { AccessibleName = "Use the default font" });
     }
 
     // ---- General ----------------------------------------------------------------------------

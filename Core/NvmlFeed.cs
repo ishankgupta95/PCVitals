@@ -5,13 +5,14 @@ using System.Runtime.InteropServices;
 namespace PCVitals.Core;
 
 /// <summary>
-/// Streams NVML readings (PCIe throughput, exact board power) from a helper process while the
+/// Streams NVML readings (PCIe throughput and link, exact board power) from a helper process while the
 /// dashboard is open. NVML commits ~20 MB on init and never releases it, so keeping it in a
 /// short-lived child means the tray app's memory drops back as soon as the dashboard closes.
 /// </summary>
 sealed class NvmlFeed
 {
-    public readonly record struct Reading(float Watts, float RxBytes, float TxBytes);
+    /// <param name="PcieGen">PCI Express generation right now (0 if the card doesn't say); drops when idle.</param>
+    public readonly record struct Reading(float Watts, float RxBytes, float TxBytes, int PcieGen = 0, int PcieWidth = 0);
 
     readonly Dictionary<string, Reading> _latest = new();
     Process? _child;
@@ -68,12 +69,20 @@ sealed class NvmlFeed
 
     void Parse(string? line)
     {
+        if (ParseLine(line) is not { } r) return;
+        lock (_latest) _latest[r.Key] = r.Reading;
+    }
+
+    internal static (string Key, Reading Reading)? ParseLine(string? line)
+    {
         var parts = line?.Split('\t');
-        if (parts is not { Length: 4 }) return;
+        if (parts is not { Length: 6 }) return null;
         if (!float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var rxKb) ||
             !float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var txKb) ||
-            !float.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var mw)) return;
-        lock (_latest) _latest[parts[0]] = new Reading(mw / 1000f, rxKb * 1024, txKb * 1024);
+            !float.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out var mw) ||
+            !int.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out var gen) ||
+            !int.TryParse(parts[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out var width)) return null;
+        return (parts[0], new Reading(mw / 1000f, rxKb * 1024, txKb * 1024, gen, width));
     }
 
     /// <summary>
@@ -82,7 +91,7 @@ sealed class NvmlFeed
     /// </summary>
     public static string Key(string name, uint? busWhenShared) => busWhenShared is { } bus ? $"{name} (bus {bus})" : name;
 
-    /// <summary>The helper: "key, rx KB/s, tx KB/s, mW" per GPU per second until the parent exits.</summary>
+    /// <summary>The helper: "key, rx KB/s, tx KB/s, mW, PCIe generation, PCIe width" per GPU per second until the parent exits.</summary>
     public static unsafe int RunChild(int parentPid)
     {
         if (!NativeLibrary.TryLoad("nvml.dll", typeof(NvmlFeed).Assembly, DllImportSearchPath.System32, out var lib)) return 1;
@@ -92,6 +101,9 @@ sealed class NvmlFeed
         var getName = (delegate* unmanaged<IntPtr, byte*, uint, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetName");
         var pcie = (delegate* unmanaged<IntPtr, int, uint*, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetPcieThroughput");
         var power = (delegate* unmanaged<IntPtr, uint*, int>)NativeLibrary.GetExport(lib, "nvmlDeviceGetPowerUsage");
+        IntPtr Optional(string name) => NativeLibrary.TryGetExport(lib, name, out var export) ? export : IntPtr.Zero;
+        var linkGen = (delegate* unmanaged<IntPtr, uint*, int>)Optional("nvmlDeviceGetCurrPcieLinkGeneration");
+        var linkWidth = (delegate* unmanaged<IntPtr, uint*, int>)Optional("nvmlDeviceGetCurrPcieLinkWidth");
         if (init() != 0) return 1;
 
         uint n = 0;
@@ -127,13 +139,15 @@ sealed class NvmlFeed
             sw.Restart();
             foreach (var (dev, name) in devices)
             {
-                uint tx = 0, rx = 0, mw = 0;
+                uint tx = 0, rx = 0, mw = 0, gen = 0, width = 0;
                 pcie(dev, 0 /* TX */, &tx); // each call samples the bus for ~20 ms
                 pcie(dev, 1 /* RX */, &rx);
                 power(dev, &mw);
+                if (linkGen != null && linkGen(dev, &gen) != 0) gen = 0;
+                if (linkWidth != null && linkWidth(dev, &width) != 0) width = 0;
                 try
                 {
-                    output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{name}\t{rx}\t{tx}\t{mw}"));
+                    output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{name}\t{rx}\t{tx}\t{mw}\t{gen}\t{width}"));
                 }
                 catch (IOException)
                 {

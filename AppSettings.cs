@@ -112,6 +112,15 @@ public sealed class AppSettings
     /// <summary>Dashboard window position and size when not maximised ("x,y,width,height"), or null before it was first moved.</summary>
     public string? DashboardBounds { get; set; }
     public bool DashboardMaximized { get; set; }
+    // Text on the dashboard and hover cards (see DashText); the defaults follow the theme.
+    /// <summary>Text (and layout) size in percent of normal.</summary>
+    public int DashboardTextScale { get; set; } = 100;
+    /// <summary>Font family, or empty for the app's own.</summary>
+    public string DashboardFont { get; set; } = "";
+    /// <summary>"#RRGGBB" for values and headings, or null for the theme's colour.</summary>
+    public string? DashboardTextColor { get; set; }
+    /// <summary>"#RRGGBB" for labels, captions and sensor names, or null for the theme's colour.</summary>
+    public string? DashboardDimTextColor { get; set; }
 
     // History saved to disk (see HistoryArchive.DefaultDir)
     public bool HistoryEnabled { get; set; } = true;

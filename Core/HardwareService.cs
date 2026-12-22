@@ -303,6 +303,7 @@ public sealed class HardwareService : IDisposable
         UpdateHardware();
 
         ReadWifi();
+        ReadLinks();
         var all = new List<HardwareReading>();
         foreach (var hw in _computer.Hardware) Collect(hw, all);
 
@@ -312,7 +313,7 @@ public sealed class HardwareService : IDisposable
             LoadNvml("GPU reports no power percentage");
 
         var latency = Latency;
-        var summary = Summarize(all, PreferredGpuId, _drives, _windowsIntegrated, _sleepingGpus, _wifi.FirstOrDefault(), latency?.Stats, latency?.Target);
+        var summary = Summarize(all, PreferredGpuId, _drives, _windowsIntegrated, _sleepingGpus, _wifi.FirstOrDefault(), latency?.Stats, latency?.Target, _gpuDetails, _links);
         _primaryGpuId = summary.Gpu?.Id;
 
         var display = all
@@ -399,10 +400,16 @@ public sealed class HardwareService : IDisposable
             }
             // NVIDIA power is read every 2 s on background polls (the last value stays on screen in between).
             bool power = first || _tick % Math.Max(1, PinGate.PowerEveryMs / Math.Max(1, IntervalMs)) == 0;
+            // Hard drives and USB drives: usually just the activity counters (see DrivePolling).
+            if (hw.HardwareType == HardwareType.Storage &&
+                !_drivePolling.NeedsFullUpdate(hw, first, watched: DetailedMode || NeedStorage || _trackedDevices.Contains(IdOf(hw))))
+                continue;
             UpdateDevice(hw, DetailedMode, connectorPins: DetailedMode || Volatile.Read(ref _tracked).Any(k => PinGate.IsPinSensor(k.SensorName)), power: power);
             if (hw.HardwareType == HardwareType.Storage) ReadDriveDetails(hw);
         }
     }
+
+    readonly DrivePolling _drivePolling = new();
 
     /// <summary>Volumes and health per drive id, refreshed whenever the drive itself is read (poll thread only).</summary>
     readonly Dictionary<string, DriveDetails> _drives = new();
@@ -482,6 +489,55 @@ public sealed class HardwareService : IDisposable
         var answer = _windowsIntegrated[id] = GpuAdapters.IsIntegrated(path, adapters, GpuAdapters.VendorOf(hw.HardwareType));
         LogOnce("igpu:" + id, $"{hw.Name}: Windows says {(answer is { } a ? a ? "integrated" : "discrete" : "nothing")} " +
                               $"({adapters.Count} adapters, device {path ?? "unknown"}).");
+    }
+
+    /// <summary>Driver version and PCIe link per GPU id (poll thread only).</summary>
+    readonly Dictionary<string, GpuDetails?> _gpuDetails = new();
+    readonly Dictionary<string, long> _gpuDetailsRead = new();
+
+    /// <summary>
+    /// Reads a GPU's <see cref="GpuDetails"/> when it is first seen, then once a minute while the dashboard is open.
+    /// Local device records only; the driver isn't asked.
+    /// </summary>
+    void ReadGpuDetails(IHardware hw, string id)
+    {
+        long now = Environment.TickCount64;
+        if (_gpuDetailsRead.TryGetValue(id, out var at) && (!DetailedMode || now - at < 60000)) return;
+        _gpuDetailsRead[id] = now;
+        try
+        {
+            uint vendor = GpuAdapters.VendorOf(hw.HardwareType);
+            var displays = GpuPowerState.DisplayInstances();
+            var instance = GpuPowerState.InstanceFor(DevicePathOf(hw), vendor, displays);
+            // Two NVIDIA cards, whose device path isn't known without NVML.
+            if (instance == null && hw.HardwareType == HardwareType.GpuNvidia && NvidiaBus(hw) is { } bus)
+                instance = GpuDetails.InstanceOnBus(vendor, bus, displays);
+            _gpuDetails[id] = instance == null ? null : GpuDetails.Read(instance, vendor);
+        }
+        catch (Exception ex)
+        {
+            LogOnce("gpu-details:" + ex.GetType().Name, $"Couldn't read driver and PCIe details of {hw.Name}: {ex.Message}");
+        }
+    }
+
+    List<NetworkLink> _links = new();
+    long _linksTick = long.MinValue / 2;
+
+    /// <summary>Link speed of the wired adapters every 5 s (a small local query each).</summary>
+    void ReadLinks()
+    {
+        if (_tick - _linksTick < Math.Max(1, 5000 / Math.Max(1, IntervalMs))) return;
+        _linksTick = _tick;
+        try
+        {
+            _links = _computer.Hardware.Where(h => h.HardwareType == HardwareType.Network)
+                .Select(h => NetworkLinks.Read(IdOf(h), h.Name)).OfType<NetworkLink>().ToList();
+        }
+        catch (Exception ex)
+        {
+            LogOnce("links:" + ex.GetType().Name, "Couldn't read network link speeds: " + ex.Message);
+            _links = new();
+        }
     }
 
     List<WifiStatus> _wifi = new();
@@ -866,7 +922,11 @@ public sealed class HardwareService : IDisposable
                 sensors.Add(Synthetic(reading.Id, $"level/free-{char.ToLowerInvariant(v.Letter)}", $"{v.Letter}: free space", SensorType.Level, v.FreePercent));
         if (hw.HardwareType == HardwareType.Network && _wifi.FirstOrDefault(w => w.Matches(reading.Id)) is { } wifi)
             sensors.Add(Synthetic(reading.Id, "level/wifi-signal", "Wi-Fi signal", SensorType.Level, wifi.SignalPercent));
-        if (hw.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel) AskWindowsIfIntegrated(hw, reading.Id);
+        if (hw.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel)
+        {
+            AskWindowsIfIntegrated(hw, reading.Id);
+            if (!asleep) ReadGpuDetails(hw, reading.Id);
+        }
         if (hw.HardwareType == HardwareType.GpuNvidia && !asleep)
         {
             LearnGpuKey(hw, reading.Id);
@@ -878,6 +938,9 @@ public sealed class HardwareService : IDisposable
                 sensors.Add(Synthetic(reading.Id, "throughput/pcie-rx", "GPU PCIe Rx", SensorType.Throughput, feed.RxBytes));
                 sensors.Add(Synthetic(reading.Id, "throughput/pcie-tx", "GPU PCIe Tx", SensorType.Throughput, feed.TxBytes));
             }
+            // Without the helper (dashboard closed) there is no "right now" for the link, so this clears it.
+            if (_gpuDetails.GetValueOrDefault(reading.Id) is { Pcie: { } link } details)
+                _gpuDetails[reading.Id] = details with { Pcie = link.WithLive(feed.PcieGen, feed.PcieWidth) };
             CalibrateOrEstimatePower(reading, key, sensors);
         }
         into.Add(reading);
@@ -960,6 +1023,13 @@ public sealed class HardwareService : IDisposable
 
     static float? Positive(float? v) => v > 0 ? v : null;
 
+    /// <summary>
+    /// Whether a CPU clock sensor is one core's clock: "Core #1" (Ryzen), "CPU Core #1" (Intel and older AMD),
+    /// "P-Core #1" / "E-Core #1" (Intel hybrid) or "CPU Core" (single core); not "Bus Speed" or "Core #1 (Effective)".
+    /// </summary>
+    internal static bool IsCoreClock(string name) => CoreClockName.IsMatch(name);
+    static readonly Regex CoreClockName = new(@"^(CPU |[A-Z]+-)?Core( #\d+)?$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     static BatterySummary? SummarizeBattery(HardwareReading? b, Dictionary<string, string> sources)
     {
         if (b == null) return null;
@@ -1015,7 +1085,7 @@ public sealed class HardwareService : IDisposable
         return sensor.Value;
     }
 
-    static GpuSummary SummarizeGpu(HardwareReading g, bool? windowsIntegrated, bool asleep, Dictionary<string, string> sources) => new()
+    static GpuSummary SummarizeGpu(HardwareReading g, bool? windowsIntegrated, bool asleep, Dictionary<string, string> sources, GpuDetails? details) => new()
     {
         Id = g.Id,
         Name = g.Name,
@@ -1035,6 +1105,7 @@ public sealed class HardwareService : IDisposable
         VramTotalMb = g.Value(SensorType.SmallData, "GPU Memory Total"),
         FanRpm = g.Value(SensorType.Fan, "GPU Fan"),
         FanPct = g.Value(SensorType.Control, "GPU Fan"),
+        Details = details,
     };
 
     /// <summary>
@@ -1051,8 +1122,9 @@ public sealed class HardwareService : IDisposable
         return (primary, second);
     }
 
-    static Summary Summarize(IReadOnlyList<HardwareReading> all, string? preferredGpu, IReadOnlyDictionary<string, DriveDetails> drives,
-                             IReadOnlyDictionary<string, bool?> windowsIntegrated, IReadOnlySet<string> sleepingGpus, WifiStatus? wifi = null, PingStats? ping = null, string? pingTarget = null)
+    internal static Summary Summarize(IReadOnlyList<HardwareReading> all, string? preferredGpu, IReadOnlyDictionary<string, DriveDetails> drives,
+                             IReadOnlyDictionary<string, bool?> windowsIntegrated, IReadOnlySet<string> sleepingGpus, WifiStatus? wifi = null, PingStats? ping = null, string? pingTarget = null,
+                             IReadOnlyDictionary<string, GpuDetails?>? gpuDetails = null, IReadOnlyList<NetworkLink>? links = null)
     {
         var cpu = all.FirstOrDefault(h => h.Type == HardwareType.Cpu);
         var memories = all.Where(h => h.Type == HardwareType.Memory).ToList();
@@ -1071,9 +1143,7 @@ public sealed class HardwareService : IDisposable
         float? cpuClock = Positive(cpu?.Value(SensorType.Clock, "Cores (Average)"));
         if (cpu != null && cpuClock == null)
         {
-            var cores = cpu.Sensors.Where(s => s.Type == SensorType.Clock && s.Value > 0 &&
-                                               s.Name.StartsWith("Core #", StringComparison.OrdinalIgnoreCase) &&
-                                               !s.Name.Contains("Effective")).ToList();
+            var cores = cpu.Sensors.Where(s => s.Type == SensorType.Clock && s.Value > 0 && IsCoreClock(s.Name)).ToList();
             if (cores.Count > 0) cpuClock = cores.Average(s => s.Value!.Value);
         }
         float? cpuTemp = Track(sources, "cputemp", cpu?.Find(SensorType.Temperature, "Core (Tctl/Tdie)", "CPU Package", "Tctl", "Package", "Core Max"))
@@ -1081,7 +1151,7 @@ public sealed class HardwareService : IDisposable
 
         // GPUs
         var gpus = all.Where(h => h.Type is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel)
-                      .Select(g => SummarizeGpu(g, windowsIntegrated.GetValueOrDefault(g.Id), sleepingGpus.Contains(g.Id), sources)).ToList();
+                      .Select(g => SummarizeGpu(g, windowsIntegrated.GetValueOrDefault(g.Id), sleepingGpus.Contains(g.Id), sources, gpuDetails?.GetValueOrDefault(g.Id))).ToList();
         var (primary, second) = PickGpus(gpus, preferredGpu);
 
         // Memory
@@ -1159,6 +1229,7 @@ public sealed class HardwareService : IDisposable
             Battery = battery,
             Sources = sources,
             Wifi = wifi,
+            Links = links ?? Array.Empty<NetworkLink>(),
             Ping = ping,
             PingTarget = pingTarget,
         };

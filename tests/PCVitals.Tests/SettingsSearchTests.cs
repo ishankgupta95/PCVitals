@@ -46,6 +46,8 @@ public sealed class SettingsSearchTests
         // Plurals and American spelling.
         Assert.Contains(Find("gradients"), h => h.Card.Title == "Background gradient");
         Assert.Contains(Find("color"), h => h.Card.Title == "Labels");
+        Assert.Contains(Find("font"), h => h.Card.Title == "Font" && h.Page == "appearance");
+        Assert.Contains(Find("text size"), h => h.Page == "appearance");
         // Every word has to match.
         Assert.Empty(Find("glow xyzzy"));
     }

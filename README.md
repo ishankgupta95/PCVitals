@@ -4,6 +4,10 @@ A lightweight Windows 11/10 system monitor that puts your PC's vitals **right on
 and network usage, temperatures and power draw are always in view. Hover any item for a detail card, or click it
 for a dashboard of every sensor in your machine.
 
+The aim is to be a close combination of **HWiNFO64 and GPU-Z** in one small app: every sensor with its minimum,
+average and maximum, plus graphics card details such as the driver version and PCIe link. It isn't there yet on
+every detail, so [suggestions](../../issues/new/choose) are welcome.
+
 ![Taskbar strip](docs/taskbar.png)
 
 ![Dashboard overview](docs/dashboard.png)
@@ -115,6 +119,10 @@ for a dashboard of every sensor in your machine.
   Good / Caution / Bad health verdict from its SMART data (spare blocks, wear, reallocated, pending and unreadable
   sectors, integrity errors), with the reasons in plain words. Free space per volume can be pinned, graphed and
   alerted on like any sensor, and "drive health" is an alert preset.
+- **Graphics card details**: driver version and date (as NVIDIA and AMD write them) and the **PCIe link**: the
+  generation and lanes the card runs at (e.g. `5.0 ×16`), and what the card supports when the slot gives it less.
+  On NVIDIA cards it also shows the speed right now while the dashboard is open, as cards slow the link when idle.
+- **Ethernet link speed** (100 Mbps, 1 Gbps, 2.5 Gbps…) of each connected wired adapter on the Network page.
 - **Wi-Fi and latency**: the Network page shows the Wi-Fi network, signal and link speed (optionally the signal on
   the NET item), and, if you turn it on, ping latency, jitter and loss to your router or a host you choose.
 - **Top processes** by CPU, memory or GPU (grouped by app, with a per-app GPU column), and a per-thread CPU load
@@ -127,6 +135,10 @@ for a dashboard of every sensor in your machine.
   name is used everywhere), hide it, show it on the taskbar, or reset its min, max and average.
 - **Overview page** with your favourite sensors and system information: Windows version, CPU, GPUs, memory
   modules, motherboard, drives.
+- **Last shutdown error**, on the Overview page: when the PC last went down unexpectedly and why, from the Windows
+  event log. Blue screens are shown with their stop code and name (e.g. `0x133 DPC_WATCHDOG_VIOLATION`); otherwise it
+  says whether power was lost, the PC froze or slept, or the power button was held. It is amber when that is what
+  ended the previous session.
 
 ### Settings
 Sidebar navigation and setting cards, with a live preview of the taskbar strip as you edit.
@@ -140,6 +152,9 @@ Sidebar navigation and setting cards, with a live preview of the taskbar strip a
 | ![Taskbar settings](docs/settings-taskbar.png) | ![Appearance settings](docs/settings-appearance.png) |
 
 - **Themes**: System (follows Windows), Light, Dark, and AMOLED black.
+- **Dashboard and hover card text**: size (90 to 200 %; rows, tiles and columns grow with it), any installed font,
+  and your own colours for the main text and for labels and captions. A colour that couldn't be read on the current
+  theme falls back to the theme's own.
 - **Temperature unit**: °C or °F.
 - **Alerts on any sensor**: when a reading stays above or below your limit for a while (CPU or GPU temperature,
   memory use, or any sensor: "fan below 300 RPM", "SSD above 60 °C"), show a notification (click it to open that
@@ -244,7 +259,12 @@ How it stays light:
     steady-state CPU from ~1.8 % to ~1.25 % of one core (non-admin `--bench`, 1 s refresh).
 - **Per-engine Direct3D counters** (about 20 per GPU) are only read while the dashboard is open. The headline
   GPU load comes from NVAPI/ADL.
-- **Demand-driven polling**: drive SMART data, DIMM SPD (over SMBus), the motherboard sensor chip and the
+- **Hard drives and USB drives are left alone.** Asking a USB drive for its SMART data every second kept it busy the
+  whole time the dashboard was open. For drives that spin or are connected by USB, SMART data (temperature, health)
+  and free space are read at most once a minute, and only while they are on screen, pinned or alerted on, or the
+  drive is in use. An idle drive nobody is watching is left alone so it can spin down, and one that Windows has
+  powered down isn't woken. Read and write rates still update every refresh, from counters Windows keeps in memory.
+- **Demand-driven polling**: SSD SMART data, DIMM SPD (over SMBus), the motherboard sensor chip and the
   non-primary GPU are read every 3–30 s unless something on screen needs them every second.
 - **Deferred discovery**: drives, USB/HID controllers, PSUs and batteries are probed after the first reading,
   so the taskbar fills in sooner.
@@ -306,11 +326,15 @@ Found a bug? Please [open an issue](../../issues/new/choose) and attach the sens
 | `Core/HistoryCsv.cs` / `Core/HeadlineSeries.cs` | CSV export of saved history, and names for the headline series |
 | `Core/Alerts.cs` | Alert rules, the engine that decides when they go off, and the alert history |
 | `Core/Drives.cs` / `Core/Network.cs` | Drive volumes and health rules; Wi-Fi status and the opt-in ping |
+| `Core/DrivePolling.cs` | How often hard drives and USB drives are read, so they aren't kept awake |
+| `Core/GpuDetails.cs` / `Core/NetworkLinks.cs` | GPU driver version and PCIe link, and wired link speed, from Windows |
+| `Core/ShutdownLog.cs` | The last unexpected shutdown, from the Windows event log |
 | `Core/NvmlFeed.cs` | Helper process that streams NVML readings while the dashboard is open |
 | `ProcessStats.cs` / `GpuProcessUsage.cs` | Top processes by CPU, memory and GPU |
 | `Vitals.cs` | Turns a snapshot into display items (labels, values, detail rows) shared by every view |
 | `TaskbarWidget.cs` / `StripFit.cs` | The per-pixel-alpha layered window drawn on the taskbar, and its fit rules |
 | `tests/PCVitals.Tests` | Unit tests (xUnit) |
+| `DashText.cs` | Text size, font and colours chosen for the dashboard and hover cards |
 | `HoverCard.cs` | Detail card shown when hovering a taskbar item |
 | `DesktopPanel.cs` / `PanelRenderer.cs` | The desktop panel window, and its classic GDI+ drawing (also used for previews and the still layer) |
 | `GifBackground.cs` | Animated GIF backgrounds: frame decoding (with the memory cap) and the GPU frame player |

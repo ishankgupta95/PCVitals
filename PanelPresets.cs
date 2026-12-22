@@ -19,8 +19,11 @@ static class PanelPresets
         ("case-full", "Case screen: everything", "Every reading, tall screen"),
     };
 
-    /// <summary>Readings many PCs don't have; left out of a preset when they read nothing (others show "--").</summary>
-    static readonly HashSet<string> Optional = new() { "cpufan", "gpufan", "cpuclock", "gpuclock", "chipset", "vrm", "gpuhotspot", "ping" };
+    /// <summary>
+    /// Readings many PCs don't have; left out of a preset when they read nothing (others show "--"). The clocks aren't
+    /// here: without the CPU clock, the GPU clock moved into its place among the CPU readings and was taken for it.
+    /// </summary>
+    static readonly HashSet<string> Optional = new() { "cpufan", "gpufan", "chipset", "vrm", "gpuhotspot", "ping" };
 
     const PanelVisual Label = PanelVisual.Label, Number = PanelVisual.Number, Bar = PanelVisual.Bar,
                       Ring = PanelVisual.Ring, Graph = PanelVisual.Graph;

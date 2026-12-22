@@ -22,6 +22,8 @@ public sealed class GpuSummary
     public float? VramTotalMb { get; init; }
     public float? FanRpm { get; init; }
     public float? FanPct { get; init; }
+    /// <summary>Driver version and PCI Express link, where Windows says.</summary>
+    public GpuDetails? Details { get; init; }
 }
 
 public sealed class DiskSummary
@@ -96,6 +98,8 @@ public sealed class Summary
 
     /// <summary>The connected Wi-Fi network, if any.</summary>
     public WifiStatus? Wifi { get; init; }
+    /// <summary>Link speed of each connected wired adapter.</summary>
+    public IReadOnlyList<NetworkLink> Links { get; init; } = Array.Empty<NetworkLink>();
     /// <summary>Latency to the router or chosen host; null unless the user turned ping on.</summary>
     public PingStats? Ping { get; init; }
     public string? PingTarget { get; init; }

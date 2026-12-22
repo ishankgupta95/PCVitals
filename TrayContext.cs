@@ -615,6 +615,7 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         ApplyLatency();
         _hw.Poke();
         Fmt.Fahrenheit = _settings.Fahrenheit;
+        DashText.Apply(_settings);
         ApplyHotkey();
         SyncIcons();
         foreach (var metric in _icons.Keys) UpdateIcon(metric, _hw.Latest?.Summary, force: true);

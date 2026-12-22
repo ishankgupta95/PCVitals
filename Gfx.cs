@@ -2,34 +2,65 @@ using System.Drawing.Drawing2D;
 
 namespace PCVitals;
 
-/// <summary>Fonts for one DPI, shared by the dashboard and hover cards and created once per DPI.</summary>
+/// <summary>Fonts for one DPI and family, shared by the owner-drawn surfaces and created once.</summary>
 sealed class UiFonts
 {
-    static readonly Dictionary<int, UiFonts> Cache = new();
+    const string DefaultFamily = "Segoe UI";
+    static readonly Dictionary<(int Dpi, string Family), UiFonts> Cache = new();
 
     public required Font Title, Sub, Big, Mid, Body, BodyBold, Small, Label, Icon, Heading, IconLarge;
 
-    public static UiFonts For(int dpi)
+    /// <param name="family">Null, or a family that isn't installed: the app's own font.</param>
+    public static UiFonts For(int dpi, string? family = null)
     {
-        if (Cache.TryGetValue(dpi, out var f)) return f;
-        Font Px(string family, float px, FontStyle style = FontStyle.Regular) =>
-            new(family, (float)Math.Round(px * dpi / 96f), style, GraphicsUnit.Pixel);
+        if (family == null || !Installed(family)) family = DefaultFamily;
+        if (Cache.TryGetValue((dpi, family), out var f)) return f;
+        Font Px(string name, float px, FontStyle style = FontStyle.Regular) =>
+            Create(name, (float)Math.Round(px * dpi / 96f), style);
+        // Headings and values use the family's semibold face where it has one, else bold.
+        string strong = Installed(family + " Semibold") ? family + " Semibold" : family;
+        var strongStyle = strong == family ? FontStyle.Bold : FontStyle.Regular;
         f = new UiFonts
         {
-            Title = Px("Segoe UI Semibold", 16),
-            Sub = Px("Segoe UI", 12),
-            Big = Px("Segoe UI Semibold", 27),
-            Mid = Px("Segoe UI Semibold", 17),
-            Body = Px("Segoe UI", 12.5f),
-            BodyBold = Px("Segoe UI Semibold", 12.5f),
-            Small = Px("Segoe UI", 11.5f),
-            Label = Px("Segoe UI", 10.5f, FontStyle.Bold),
+            Title = Px(strong, 16, strongStyle),
+            Sub = Px(family, 12),
+            Big = Px(strong, 27, strongStyle),
+            Mid = Px(strong, 17, strongStyle),
+            Body = Px(family, 12.5f),
+            BodyBold = Px(strong, 12.5f, strongStyle),
+            Small = Px(family, 11.5f),
+            Label = Px(family, 10.5f, FontStyle.Bold),
             Icon = Px("Segoe Fluent Icons", 14),
-            Heading = Px("Segoe UI Semibold", 21),
+            Heading = Px(strong, 21, strongStyle),
             IconLarge = Px("Segoe Fluent Icons", 18),
         };
-        Cache[dpi] = f;
+        Cache[(dpi, family)] = f;
         return f;
+    }
+
+    static readonly Dictionary<string, bool> Families = new(StringComparer.OrdinalIgnoreCase);
+
+    static bool Installed(string family)
+    {
+        if (Families.TryGetValue(family, out var known)) return known;
+        try
+        {
+            using var f = new FontFamily(family);
+            return Families[family] = true;
+        }
+        catch (ArgumentException)
+        {
+            return Families[family] = false;
+        }
+    }
+
+    /// <summary>The font in the style asked for, or the nearest one the family has (some only come in bold or italic).</summary>
+    static Font Create(string family, float px, FontStyle style)
+    {
+        foreach (var s in new[] { style, FontStyle.Regular, FontStyle.Bold, FontStyle.Italic })
+            try { return new Font(family, px, s, GraphicsUnit.Pixel); }
+            catch (ArgumentException) { }
+        return new Font(DefaultFamily, px, style, GraphicsUnit.Pixel);
     }
 }
 

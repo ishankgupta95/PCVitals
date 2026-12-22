@@ -204,6 +204,8 @@ static class Vitals
                 var adapter = snap.Hardware.FirstOrDefault(h => h.Type == HardwareType.Network && h.Name == s.NetAdapter);
                 if (adapter?.Value(SensorType.Data, "Data Downloaded") is { } dl) v.Rows.Add(new("Downloaded this session", $"{dl:0.0} GB"));
                 if (adapter?.Value(SensorType.Data, "Data Uploaded") is { } ul) v.Rows.Add(new("Uploaded this session", $"{ul:0.0} GB"));
+                foreach (var link in s.Links)
+                    v.Rows.Add(new(s.Links.Count == 1 && s.Wifi == null ? "Link speed" : $"Link speed · {link.Name}", link.Text));
                 if (s.Wifi is { } wifi)
                 {
                     v.Rows.Add(new("Wi-Fi network", wifi.Ssid.Length > 0 ? wifi.Ssid : "(hidden)"));
@@ -402,6 +404,13 @@ static class Vitals
             v.Rows.Add(new(g.Integrated ? "Reserved memory" : "VRAM", $"{Fmt.Sensor(SensorType.SmallData, g.VramUsedMb)} / {Fmt.Sensor(SensorType.SmallData, vt)}"));
         if (g.FanRpm is { } rpm)
             v.Rows.Add(new("Fans", rpm < 1 ? "Stopped (zero-RPM mode)" : $"{rpm:0} RPM{(g.FanPct is { } fp ? $"  ·  {fp:0}%" : "")}"));
+        // An integrated GPU's link is inside the processor and says nothing useful.
+        if (!g.Integrated && g.Details?.Pcie is { } pcie)
+        {
+            v.Rows.Add(new("PCIe link", pcie.Current));
+            if (pcie.CardSupports is { } max) v.Rows.Add(new("PCIe the card supports", max));
+        }
+        if (g.Details?.DriverText is { } driver) v.Rows.Add(new("Driver", driver));
         return v;
     }
 

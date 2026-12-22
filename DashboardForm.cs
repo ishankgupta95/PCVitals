@@ -59,7 +59,7 @@ sealed class DashboardForm : Form
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
-        MinimumSize = MinimumFor(e.DeviceDpiNew);
+        MinimumSize = MinimumFor(e.DeviceDpiNew, Screen.FromRectangle(e.SuggestedRectangle));
     }
 
     /// <summary>Set by the app on exit; closing the window otherwise just hides it (the app stays in the tray).</summary>
@@ -105,12 +105,13 @@ sealed class DashboardForm : Form
     /// <summary>Repaints with data that arrived in the background (e.g. saved history).</summary>
     public void RefreshView() => _view.Invalidate();
 
-    /// <summary>Re-reads theme colours after the palette changed.</summary>
+    /// <summary>Re-reads theme colours and text settings after they changed.</summary>
     public void ApplyTheme()
     {
         BackColor = Theme.Bg;
         _view.BackColor = Theme.Bg;
         if (IsHandleCreated) Native.ApplyRoundedDarkFrame(Handle);
+        if (_placed) MinimumSize = MinimumFor(DeviceDpi, Screen.FromControl(this)); // larger text needs a larger window
         _view.Invalidate();
     }
 
@@ -139,7 +140,7 @@ sealed class DashboardForm : Form
 
     void Place(Point anchor)
     {
-        MinimumSize = MinimumFor((int)MonitorDpi(anchor));
+        MinimumSize = MinimumFor((int)MonitorDpi(anchor), Screen.FromPoint(anchor));
         if (ParseBounds(_settings.DashboardBounds) is { } saved && Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(saved)))
         {
             Bounds = saved;
@@ -148,7 +149,7 @@ sealed class DashboardForm : Form
         {
             // First run: a comfortable size, centred on the display the user opened it from.
             var wa = Screen.FromPoint(anchor).WorkingArea;
-            float scale = MonitorDpi(anchor) / 96f;
+            float scale = DashText.Dpi((int)MonitorDpi(anchor)) / 96f;
             int w = Math.Min(wa.Width - 40, (int)(1100 * scale)), h = Math.Min(wa.Height - 40, (int)(800 * scale));
             Bounds = new Rectangle(wa.Left + (wa.Width - w) / 2, wa.Top + (wa.Height - h) / 2, w, h);
         }
@@ -177,7 +178,12 @@ sealed class DashboardForm : Form
         return v[2] > 100 && v[3] > 100 ? new Rectangle(v[0], v[1], v[2], v[3]) : null;
     }
 
-    static Size MinimumFor(int dpi) => new((int)(720 * dpi / 96f), (int)(480 * dpi / 96f));
+    /// <summary>Room for the layout at the chosen text size, but never more than the display has.</summary>
+    static Size MinimumFor(int dpi, Screen screen)
+    {
+        float scale = DashText.Dpi(dpi) / 96f;
+        return new Size(Math.Min((int)(720 * scale), screen.WorkingArea.Width), Math.Min((int)(480 * scale), screen.WorkingArea.Height));
+    }
 
     internal static uint MonitorDpi(Point p)
     {

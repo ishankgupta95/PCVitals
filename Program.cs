@@ -100,6 +100,7 @@ static class Program
         var settings = AppSettings.Load();
         Theme.Apply(settings.ColorTheme);
         Fmt.Fahrenheit = settings.Fahrenheit;
+        DashText.Apply(settings);
         Application.Run(new TrayContext(settings, admin));
         ReleaseSingleInstance();
         return 0;
@@ -215,11 +216,17 @@ static class Program
         sb.AppendLine($"CPU  {s.CpuName} ({s.CpuShortName}): load {s.CpuLoad} temp {s.CpuTemp} power {s.CpuPower} clock {s.CpuClock}");
         foreach (var g in s.Gpus)
             sb.AppendLine($"GPU  {g.Name} ({g.ShortName}) integrated={g.Integrated} sleeping={g.Sleeping} primary={g == s.Gpu}: load {g.Load} temp {g.Temp} power {g.Power} vram {g.VramUsedMb}/{g.VramTotalMb}");
+        foreach (var g in s.Gpus)
+            if (g.Details is { } d)
+                sb.AppendLine($"GPU  {g.ShortName}: driver {d.DriverText ?? "unknown"}  PCIe {d.Pcie?.Current ?? "unknown"}{(d.Pcie?.CardSupports is { } max ? $" (card supports {max})" : "")}");
         sb.AppendLine($"RAM  {s.RamUsedGb}/{s.RamTotalGb} GB ({s.RamLoad}%)  board {s.BoardName} chipset {s.ChipsetTemp}  net {s.NetDown}/{s.NetUp}");
         foreach (var d in s.Disks)
             sb.AppendLine($"DISK {d.Name} [{d.Letters}] health {d.Health.Word}{(d.Health.Notes.Count > 0 ? ": " + string.Join(" ", d.Health.Notes) : "")}"
                           + string.Concat(d.Volumes.Select(v => $"  {v.Letter}: {v.FreePercent:0}% free")));
         sb.AppendLine(s.Wifi is { } w ? $"WIFI {w.Ssid} signal {w.SignalPercent}% link {w.RxMbps}/{w.TxMbps} Mbps" : "WIFI not connected");
+        sb.AppendLine(s.Links.Count == 0 ? "LINK no wired adapter connected" : "LINK " + string.Join(", ", s.Links.Select(l => $"{l.Name} {l.Text}")));
+        try { sb.AppendLine($"LAST SHUTDOWN ERROR {ShutdownLog.Read().Text}"); }
+        catch (Exception ex) { sb.AppendLine($"LAST SHUTDOWN ERROR unknown ({ex.Message})"); }
         sb.AppendLine(s.Ping is { } p ? $"PING {s.PingTarget}: avg {p.AvgMs:0.0} ms jitter {p.JitterMs:0.0} ms loss {p.LossPercent:0}% ({p.Samples} pings)" : latency == null ? "PING off" : "PING no replies yet");
         foreach (var h in snap.Hardware)
         {
@@ -688,7 +695,7 @@ static class Program
         {
             Theme.Apply(mode);
             settings.DashboardPage = page;
-            using var view = new DashboardView(settings, IsAdmin()) { MachineLabel = "My PC", HistoryProvider = hw.GetHistory };
+            using var view = new DashboardView(settings, IsAdmin()) { MachineLabel = "My PC", Shutdown = () => ShutdownReport.Clean, HistoryProvider = hw.GetHistory };
             view.SampleProcessesNow();
             Thread.Sleep(1000);
             view.SampleProcessesNow();
@@ -699,6 +706,27 @@ static class Program
             view.DrawToBitmap(bmp, new Rectangle(0, 0, w, h));
             bmp.Save(Path.Combine(dir, file), ImageFormat.Png);
         }
+
+        // Check: large text in another font and colours, on the pages with the tightest layout.
+        settings.DashboardTextScale = 150;
+        settings.DashboardFont = "Verdana";
+        settings.DashboardTextColor = "#FFE9B0";
+        settings.DashboardDimTextColor = "#D0D6E4";
+        DashText.Apply(settings);
+        foreach (var (file, page) in new[] { ("check-text-overview.png", "overview"), ("check-text-gpu.png", gpuPage) })
+        {
+            Theme.Apply(ThemeMode.Dark);
+            settings.DashboardPage = page;
+            using var view = new DashboardView(settings, IsAdmin()) { MachineLabel = "My PC", HistoryProvider = hw.GetHistory, Shutdown = () => ShutdownReport.Clean };
+            view.SampleProcessesNow();
+            view.Size = new Size(1500 * view.DeviceDpi / 96, 1500 * view.DeviceDpi / 96);
+            view.SetSnapshot(hw.UpdateOnce());
+            using var bmp = new Bitmap(view.Width, view.Height);
+            view.DrawToBitmap(bmp, new Rectangle(Point.Empty, view.Size));
+            bmp.Save(Path.Combine(dir, file), ImageFormat.Png);
+        }
+        (settings.DashboardTextScale, settings.DashboardFont, settings.DashboardTextColor, settings.DashboardDimTextColor) = (100, "", null, null);
+        DashText.Apply(settings);
 
         // Check: which pages offer the advanced / hidden sensor toggles (only those where they change the list).
         {
@@ -731,7 +759,7 @@ static class Program
             settings.DashboardPage = "cpu";
             settings.GraphSeconds = 7 * 86400;
             var week = archive.Load(DateTime.Now.AddDays(-7), DateTime.Now, 5);
-            using var view = new DashboardView(settings, IsAdmin()) { MachineLabel = "My PC", HistoryProvider = hw.GetHistory, LongHistoryProvider = _ => week };
+            using var view = new DashboardView(settings, IsAdmin()) { MachineLabel = "My PC", Shutdown = () => ShutdownReport.Clean, HistoryProvider = hw.GetHistory, LongHistoryProvider = _ => week };
             int w = (int)(920 * view.DeviceDpi / 96f), h = (int)(740 * view.DeviceDpi / 96f);
             view.Size = new Size(w, h);
             view.SetSnapshot(snap);
