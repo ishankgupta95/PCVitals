@@ -24,6 +24,16 @@ public sealed class SettingsTests : IDisposable
     }
 
     [Fact]
+    public void Only_the_very_first_start_counts_as_the_first_run()
+    {
+        var s = AppSettings.LoadFrom(FilePath);
+        Assert.True(s.FirstRun);
+        s.SaveTo(FilePath);
+        Assert.DoesNotContain("FirstRun", File.ReadAllText(FilePath));
+        Assert.False(AppSettings.LoadFrom(FilePath).FirstRun);
+    }
+
+    [Fact]
     public void Corrupt_file_gives_defaults_instead_of_crashing()
     {
         File.WriteAllText(FilePath, "{ this is not json");

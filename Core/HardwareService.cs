@@ -31,14 +31,7 @@ public sealed class HardwareService : IDisposable
 
     // Drives, USB/HID controllers, PSUs and batteries are slow to discover and not needed for the
     // first taskbar reading, so they're enabled after it (see EnableDeferredGroups).
-    readonly Computer _computer = new()
-    {
-        IsCpuEnabled = true,
-        IsGpuEnabled = true,
-        IsMemoryEnabled = true,
-        IsMotherboardEnabled = true,
-        IsNetworkEnabled = true,
-    };
+    readonly Computer _computer = new();
     readonly HashSet<IHardware> _seen = new();
     bool _deferredEnabled;
 
@@ -49,6 +42,10 @@ public sealed class HardwareService : IDisposable
     volatile bool _running;
     volatile Snapshot? _latest;
     bool _opened;
+    volatile string _stage = "starting";
+
+    /// <summary>What the poll thread is doing now, so a driver call that never returns can be named in the log.</summary>
+    public string Stage => _stage;
 
     public Snapshot? Latest => _latest;
     public int IntervalMs { get; set; } = 1000;
@@ -281,8 +278,15 @@ public sealed class HardwareService : IDisposable
         if (!_opened)
         {
             if (_lean) _nvmlBlocked = NvmlBlocker.Block();
+            _stage = "opening the hardware library";
             _computer.Open();
             _opened = true;
+            // One group at a time, so the log can name one that hangs, and one that fails doesn't take the rest with it.
+            EnableGroup("motherboard", () => _computer.IsMotherboardEnabled = true);
+            EnableGroup("processor", () => _computer.IsCpuEnabled = true);
+            EnableGroup("memory", () => _computer.IsMemoryEnabled = true);
+            EnableGroup("graphics card", () => _computer.IsGpuEnabled = true);
+            EnableGroup("network", () => _computer.IsNetworkEnabled = true);
             // The memory/CPU optimisations reach into LibreHardwareMonitor internals. If an update
             // changed them the app still works, just heavier; make that visible in the log.
             if (_lean && _computer.Hardware.Any(h => h.HardwareType == HardwareType.GpuNvidia))
@@ -362,6 +366,7 @@ public sealed class HardwareService : IDisposable
         // Snapshots carry the short window the taskbar/tiles draw; the dashboard asks for longer ranges.
         var snap = new Snapshot(DateTime.Now, display, summary, _history.Recent(HistoryLength), all);
         _latest = snap;
+        _stage = "waiting for the next poll";
         return snap;
     }
 
@@ -404,6 +409,7 @@ public sealed class HardwareService : IDisposable
             if (hw.HardwareType == HardwareType.Storage &&
                 !_drivePolling.NeedsFullUpdate(hw, first, watched: DetailedMode || NeedStorage || _trackedDevices.Contains(IdOf(hw))))
                 continue;
+            _stage = hw.Name;
             UpdateDevice(hw, DetailedMode, connectorPins: DetailedMode || Volatile.Read(ref _tracked).Any(k => PinGate.IsPinSensor(k.SensorName)), power: power);
             if (hw.HardwareType == HardwareType.Storage) ReadDriveDetails(hw);
         }
@@ -809,10 +815,17 @@ public sealed class HardwareService : IDisposable
     public void EnableDeferredGroups()
     {
         _deferredEnabled = true;
-        _computer.IsStorageEnabled = true;
-        _computer.IsControllerEnabled = true;
-        _computer.IsPsuEnabled = true;
-        _computer.IsBatteryEnabled = true;
+        EnableGroup("drives", () => _computer.IsStorageEnabled = true);
+        EnableGroup("fan controllers", () => _computer.IsControllerEnabled = true);
+        EnableGroup("power supply", () => _computer.IsPsuEnabled = true);
+        EnableGroup("battery", () => _computer.IsBatteryEnabled = true);
+    }
+
+    void EnableGroup(string name, Action enable)
+    {
+        _stage = "looking for: " + name;
+        try { enable(); }
+        catch (Exception ex) { LogOnce("group:" + name, $"Couldn't open hardware group \"{name}\" (continuing without it): {ex}"); }
     }
 
     static int Rank(HardwareType type)
@@ -1239,8 +1252,15 @@ public sealed class HardwareService : IDisposable
     {
         _running = false;
         _wake.Set();
-        _thread?.Join(3000);
+        bool stopped = _thread?.Join(3000) ?? true;
         _nvmlFeed.SetWanted(false, false);
+        if (!stopped)
+        {
+            // The poller is stuck in a driver. Closing the library now could wait on the same driver forever, on the
+            // UI thread, leaving an invisible process that blocks the next start. Windows frees it all at exit.
+            Program.Log($"The sensor poller didn't stop (stuck at: {_stage}); exiting without closing the hardware library.");
+            return;
+        }
         if (_nvmlBlocked) NvmlBlocker.Unblock(); // otherwise Close() tries to shut down an NVML that never started
         try
         {

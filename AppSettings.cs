@@ -71,6 +71,9 @@ public sealed class AppSettings
     static readonly string FilePath = Path.Combine(Dir, "settings.json");
     internal static readonly JsonSerializerOptions Json = new() { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
 
+    /// <summary>True when there was no settings file: PC Vitals hasn't run for this user before.</summary>
+    [JsonIgnore] public bool FirstRun { get; private set; }
+
     /// <summary>0 when missing from the file, i.e. a v1 settings file.</summary>
     public int Version { get; set; }
 
@@ -236,7 +239,7 @@ public sealed class AppSettings
         {
             settings = File.Exists(path)
                 ? JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path), Json) ?? new AppSettings { Version = CurrentVersion }
-                : new AppSettings { Version = CurrentVersion };
+                : new AppSettings { Version = CurrentVersion, FirstRun = true };
         }
         catch
         {

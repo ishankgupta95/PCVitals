@@ -1,6 +1,7 @@
 ﻿using System.Diagnostics;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using LibreHardwareMonitor.Hardware;
@@ -11,6 +12,8 @@ static class Program
 {
     const string MutexName = @"Local\PCVitals.SingleInstance";
     const string ExitEventName = @"Local\PCVitals.Exit";
+    const string ShowEventName = @"Local\PCVitals.Show";
+    const string ShownEventName = @"Local\PCVitals.Shown";
     static Mutex? _mutex;
 
     [STAThread]
@@ -77,11 +80,28 @@ static class Program
 
         if (!AcquireSingleInstance())
         {
-            if (!replace) return 0;
-            // An elevated instance's kernel objects can only be signalled from another elevated process.
-            if (!admin) return Relaunch(elevated: true, args) ? 0 : 1;
-            SignalExit();
-            if (!WaitForSingleInstance(TimeSpan.FromSeconds(8))) return 1;
+            if (!replace)
+            {
+                switch (ShowRunningInstance(TimeSpan.FromSeconds(10)))
+                {
+                    case RunningInstance.Shown: return 0;
+                    case RunningInstance.NoAnswer:
+                        Log("Started again, but the running PC Vitals didn't answer.");
+                        ApplicationConfiguration.Initialize();
+                        MessageBox.Show("PC Vitals is already running, but it isn't answering. It may be stuck, or an older version.\n\n" +
+                                        "End PCVitals.exe in Task Manager (Details tab), then start it again. If this keeps happening, please report it " +
+                                        "and attach this file:\n" + LogPath, "PC Vitals", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return 1;
+                }
+                // It exited meanwhile and we hold the lock now: start normally.
+            }
+            else
+            {
+                // An elevated instance's kernel objects can only be signalled from another elevated process.
+                if (!admin) return Relaunch(elevated: true, args) ? 0 : 1;
+                SignalExit();
+                if (!WaitForSingleInstance(TimeSpan.FromSeconds(8))) return 1;
+            }
         }
 
         // CPU temperatures, power and motherboard sensors need ring-0 access, i.e. admin rights.
@@ -89,6 +109,7 @@ static class Program
         if (!admin && !args.Contains("--no-elevate"))
         {
             ReleaseSingleInstance();
+            Log("Asking for administrator rights.");
             if (Relaunch(elevated: true, Array.Empty<string>())) return 0;
             if (!AcquireSingleInstance()) return 0;
         }
@@ -97,6 +118,7 @@ static class Program
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, e) => LogError(e.Exception);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => LogError(e.ExceptionObject as Exception);
+        Log($"Starting {Application.ProductVersion} on Windows {Environment.OSVersion.Version}, {(admin ? "administrator" : "limited mode")}.");
         var settings = AppSettings.Load();
         Theme.Apply(settings.ColorTheme);
         Fmt.Fahrenheit = settings.Fahrenheit;
@@ -167,6 +189,88 @@ static class Program
         catch { return null; }
     }
 
+    enum RunningInstance { Shown, NoAnswer, Gone }
+
+    /// <summary>
+    /// Asks the running instance to open its dashboard and waits for it to answer. Keeps trying for the lock too:
+    /// the other instance may be on its way out (<see cref="RunningInstance.Gone"/>: we hold the lock).
+    /// </summary>
+    static RunningInstance ShowRunningInstance(TimeSpan timeout)
+    {
+        var until = DateTime.UtcNow + timeout;
+        EventWaitHandle? shown = null;
+        try
+        {
+            while (DateTime.UtcNow < until)
+            {
+                if (AcquireSingleInstance()) return RunningInstance.Gone;
+                try
+                {
+                    // The events may not exist yet if it is still starting.
+                    if (shown == null && EventWaitHandle.TryOpenExisting(ShownEventName, out shown))
+                    {
+                        shown.Reset();
+                        AllowSetForegroundWindow(-1 /* ASFW_ANY */); // we were just clicked; let it come to the front
+                        using var show = EventWaitHandle.OpenExisting(ShowEventName);
+                        show.Set();
+                    }
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException or IOException)
+                {
+                    shown?.Dispose();
+                    shown = null;
+                }
+                if (shown == null) Thread.Sleep(150);
+                else if (shown.WaitOne(150)) return RunningInstance.Shown;
+            }
+            return RunningInstance.NoAnswer;
+        }
+        finally
+        {
+            shown?.Dispose();
+        }
+    }
+
+    [DllImport("user32.dll")]
+    static extern bool AllowSetForegroundWindow(int processId);
+
+    /// <summary>
+    /// The events <see cref="ShowRunningInstance"/> uses. PC Vitals usually runs elevated and is started again without
+    /// elevation, so everyone signed in here may signal them (all that does is open the dashboard).
+    /// </summary>
+    public static (EventWaitHandle Show, EventWaitHandle Shown)? CreateShowSignals()
+    {
+        try
+        {
+            var security = new EventWaitHandleSecurity();
+            void Allow(IdentityReference who, EventWaitHandleRights rights) =>
+                security.AddAccessRule(new EventWaitHandleAccessRule(who, rights, AccessControlType.Allow));
+            Allow(new SecurityIdentifier(WellKnownSidType.InteractiveSid, null), EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize);
+            Allow(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), EventWaitHandleRights.FullControl);
+            Allow(WindowsIdentity.GetCurrent().User!, EventWaitHandleRights.FullControl);
+            // "Shown" is opened first by the other side, so it is created last.
+            var show = EventWaitHandleAcl.Create(false, EventResetMode.AutoReset, ShowEventName, out _, security);
+            return (show, EventWaitHandleAcl.Create(false, EventResetMode.AutoReset, ShownEventName, out _, security));
+        }
+        catch (Exception ex)
+        {
+            Log("Starting PC Vitals again won't open the dashboard: " + ex);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Ends the process if exiting takes longer than <paramref name="after"/> (a stuck driver): left behind, it would have
+    /// no window or tray icon and keep PC Vitals from starting again.
+    /// </summary>
+    public static void KillIfStillRunning(TimeSpan after) =>
+        new Thread(() =>
+        {
+            Thread.Sleep(after);
+            Log($"Still running {after.TotalSeconds:0} s after exiting; ending the process.");
+            Process.GetCurrentProcess().Kill();
+        }) { IsBackground = true, Name = "Exit watchdog" }.Start();
+
     static void SignalExit()
     {
         try
@@ -181,13 +285,14 @@ static class Program
 
     static void LogError(Exception? ex) => Log(ex?.ToString() ?? "unknown error");
 
+    static readonly string LogPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PCVitals", "error.log");
+
     public static void Log(string message)
     {
         try
         {
-            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PCVitals");
-            Directory.CreateDirectory(dir);
-            File.AppendAllText(Path.Combine(dir, "error.log"), $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}\n\n");
+            Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
+            File.AppendAllText(LogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}\n\n");
         }
         catch
         {

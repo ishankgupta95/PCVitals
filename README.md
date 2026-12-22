@@ -213,6 +213,8 @@ dotnet test tests/PCVitals.Tests
 |---|---|
 | Hover a taskbar item | Detail card for that component |
 | Click a taskbar item | Open the dashboard on that item's page (click the same item again to minimise it) |
+| Start PC Vitals for the first time | The dashboard opens; after that it starts quietly on the taskbar and in the tray |
+| Start PC Vitals while it is running | Open the running one's dashboard |
 | Click the tray icon | Open the dashboard, or bring it to the front |
 | Close the dashboard window | It hides; PC Vitals keeps running in the tray (exit from the tray menu) |
 | Drag the taskbar strip sideways | Move it (Settings → Taskbar → Reset puts it back) |
@@ -223,6 +225,13 @@ dotnet test tests/PCVitals.Tests
 
 On Windows 11, new tray icons start in the overflow (`^`) menu. The taskbar strip doesn't need this, but you
 can drag the PC Vitals icon onto the taskbar if you like.
+
+### It's in Task Manager, but I can't see it
+
+Start PC Vitals again: that opens the dashboard of the one already running. If it doesn't answer within 10 seconds you
+get a message saying so; end `PCVitals.exe` in Task Manager and start it again. The strip appears with the first
+sensor reading, so a driver that hangs holds it up. After 30 seconds without a reading PC Vitals shows a notification
+and writes what it was waiting for to `%APPDATA%\PCVitals\error.log`; please attach that file to a bug report.
 
 ## Performance
 
@@ -309,7 +318,7 @@ PCVitals.exe --replace                       # replace a running instance with t
 PCVitals.exe --no-elevate                    # skip the admin prompt (limited mode)
 ```
 
-Unexpected errors are written to `%APPDATA%\PCVitals\error.log`. The same log notes, once, if a sensor poll fails
+Unexpected errors, and each start, are written to `%APPDATA%\PCVitals\error.log`. The same log notes, once, if a sensor poll fails
 or one of the memory/CPU optimisations can't be applied (for example after a LibreHardwareMonitor update), so a
 quiet loss of efficiency doesn't go unnoticed. The library version is pinned for that reason.
 

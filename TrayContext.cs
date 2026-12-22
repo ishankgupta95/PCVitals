@@ -106,6 +106,7 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         _placementTimer.Tick += (_, _) =>
         {
             if (_exiting || _widget.IsDisposed) return;
+            NoticeSlowStart();
             _placementTimer.Interval = _widget.CheckPlacement() ? 150 : 1000;
             foreach (var extra in _extraWidgets.Values) extra.CheckPlacement();
             foreach (var panel in _panels) panel.CheckPlacement();
@@ -145,6 +146,32 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
             catch (InvalidOperationException) { }
         }));
         _hw.Start();
+        ListenForShowSignal();
+        if (_settings.FirstRun)
+        {
+            // The strip only appears with the first reading and Windows 11 hides new tray icons, so the very first
+            // start would otherwise look like nothing happened.
+            _settings.Save();
+            _dash.BeginInvoke(() => ShowDashboard());
+        }
+        Program.Log("Started; the tray icon is up.");
+    }
+
+    // ---- Slow or stuck start ----------------------------------------------------------------
+
+    const int SlowStartMs = 30_000;
+    readonly long _startedAt = Environment.TickCount64;
+    bool _slowStartNoticed;
+
+    /// <summary>The strip waits for the first reading. If a driver holds that up, say so instead of showing nothing.</summary>
+    void NoticeSlowStart()
+    {
+        if (_slowStartNoticed || _hw.Latest != null || Environment.TickCount64 - _startedAt < SlowStartMs) return;
+        _slowStartNoticed = true;
+        Program.Log($"No sensor reading {SlowStartMs / 1000} s after starting (stuck at: {_hw.Stage}).");
+        ShowNotification("Still waiting for the sensors",
+                         $"PC Vitals is running, but hasn't had a reading yet ({_hw.Stage}). The taskbar stats appear after the first one.",
+                         ToolTipIcon.Warning, null, () => ShowDashboard());
     }
 
     // ---- History on disk ------------------------------------------------------------------
@@ -590,6 +617,27 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
             try { _dash.BeginInvoke(Exit); }
             catch (InvalidOperationException) { }
         }) { IsBackground = true, Name = "Exit signal" }.Start();
+    }
+
+    /// <summary>Starting PC Vitals again while it runs opens the dashboard of the running one.</summary>
+    void ListenForShowSignal()
+    {
+        if (Program.CreateShowSignals() is not var (show, shown)) return;
+        new Thread(() =>
+        {
+            while (true)
+            {
+                show.WaitOne();
+                if (_exiting) return;
+                // Answered from the UI thread, so a stuck window isn't reported as shown.
+                BeginInvokeSafe(() =>
+                {
+                    if (_exiting) return;
+                    ShowDashboard();
+                    shown.Set();
+                });
+            }
+        }) { IsBackground = true, Name = "Show signal" }.Start();
     }
 
     // ---- ISettingsHost ----------------------------------------------------------------------
@@ -1085,6 +1133,7 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
     {
         if (_exiting) return;
         _exiting = true;
+        Program.KillIfStillRunning(TimeSpan.FromSeconds(15));
         _placementTimer.Stop();
         Theme.Changed -= OnThemeChanged;
         Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
