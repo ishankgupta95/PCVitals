@@ -63,6 +63,8 @@ sealed class DashboardView : Control
     int _dragStartY;
     float _dragStartScroll;
     Point _mouse = new(-1, -1);
+    /// <summary>Everything drawn differently under the mouse, noted while painting, so moving the mouse repaints only when that changes.</summary>
+    readonly List<Rectangle> _hovers = new();
     UiFonts _f = null!;
     static string? _osName;
 
@@ -107,6 +109,9 @@ sealed class DashboardView : Control
         if (Visible && ShowsProcesses(_settings.DashboardPage)) _procs.Sample(includeGpu: true);
         Invalidate();
     }
+
+    /// <summary>The dashboard was closed or minimised.</summary>
+    public void Rest() => _procs.Pause();
 
     /// <summary>Takes a process sample regardless of visibility (README previews).</summary>
     internal void SampleProcessesNow() => _procs.Sample(includeGpu: true);
@@ -290,6 +295,7 @@ sealed class DashboardView : Control
         g.Clear(Theme.Bg);
         _hits.Clear();
         _sensorRows.Clear();
+        _hovers.Clear();
         _plot = Rectangle.Empty;
 
         int w = ClientSize.Width, h = ClientSize.Height, headerH = S(58);
@@ -344,7 +350,7 @@ sealed class DashboardView : Control
         {
             int ww = Gfx.TextWidth(g, b.Text, _f.Small) + S(20);
             var r = new Rectangle((width - ww) / 2, S(16), ww, S(26));
-            Gfx.FillRounded(g, r, S(13), Theme.WithAlpha(Theme.Warn, r.Contains(_mouse) ? 60 : 36));
+            Gfx.FillRounded(g, r, S(13), Theme.WithAlpha(Theme.Warn, Hovered(r) ? 60 : 36));
             // The light theme's amber is ~3.3:1 on its own tint; a darker amber reads at ~5.5:1.
             var ink = Theme.IsLight ? Color.FromArgb(128, 78, 0) : Theme.Warn;
             Gfx.Text(g, b.Text, _f.Small, ink, r, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
@@ -371,7 +377,7 @@ sealed class DashboardView : Control
 
     void DrawIconButton(Graphics g, Rectangle r, string glyph, Color color, string name, Action onClick)
     {
-        if (r.Contains(_mouse)) Gfx.FillRounded(g, r, S(6), Theme.SurfaceHover);
+        if (Hovered(r)) Gfx.FillRounded(g, r, S(6), Theme.SurfaceHover);
         Gfx.Text(g, glyph, _f.Icon, color, r, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         _hits.Add((r, onClick, name));
     }
@@ -389,7 +395,7 @@ sealed class DashboardView : Control
             var r = new Rectangle(area.Left + pad, y, area.Width - pad * 2, entryH - S(4));
             bool selected = p == current;
             if (selected) Gfx.FillRounded(g, r, S(8), Theme.SurfaceHover);
-            else if (r.Contains(_mouse)) Gfx.FillRounded(g, r, S(8), Theme.Surface);
+            else if (Hovered(r)) Gfx.FillRounded(g, r, S(8), Theme.Surface);
             if (selected)
             {
                 using var bar = new SolidBrush(p.Accent);
@@ -492,7 +498,7 @@ sealed class DashboardView : Control
         foreach (var e in favorites)
         {
             var row = new Rectangle(x + S(8), ry, w - S(16), rowH);
-            if (row.Contains(_mouse)) Gfx.FillRounded(g, row, S(5), Theme.SurfaceHover);
+            if (Hovered(row)) Gfx.FillRounded(g, row, S(5), Theme.SurfaceHover);
             var name = _settings.SensorName(e.Id, e.Sensor.Name);
             var value = Fmt.Sensor(e.Sensor.Type, e.Sensor.Value);
             using (var dot = new SolidBrush(Theme.ForHardware(e.Hardware.Type))) g.FillEllipse(dot, x + S(16), ry + rowH / 2 - S(3), S(7), S(7));
@@ -549,7 +555,7 @@ sealed class DashboardView : Control
 
     void DrawTile(Graphics g, Rectangle r, ItemView v)
     {
-        bool hover = r.Contains(_mouse);
+        bool hover = Hovered(r);
         Gfx.FillRounded(g, r, S(10), hover ? Theme.SurfaceHover : Theme.Surface);
 
         var spark = new Rectangle(r.Left, r.Top + r.Height * 48 / 100, r.Width, r.Height * 52 / 100);
@@ -621,7 +627,7 @@ sealed class DashboardView : Control
             var toggle = _settings.ShowAdvancedSensors ? $"Hide advanced ({advancedCount})" : $"Show advanced ({advancedCount})";
             int tw = Gfx.TextWidth(g, toggle, _f.Small);
             var tr = new Rectangle(right - tw - S(14), y - S(5), tw + S(14), S(24));
-            if (tr.Contains(_mouse)) Gfx.FillRounded(g, tr, S(6), Theme.SurfaceHover);
+            if (Hovered(tr)) Gfx.FillRounded(g, tr, S(6), Theme.SurfaceHover);
             Gfx.Text(g, toggle, _f.Small, Theme.Cpu, tr, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             AddHit(tr, $"{(_settings.ShowAdvancedSensors ? "Hide" : "Show")} {advancedCount} advanced sensors", () =>
             {
@@ -637,7 +643,7 @@ sealed class DashboardView : Control
             var hiddenToggle = _settings.ShowHiddenSensors ? "Leave out hidden" : $"Show hidden ({hiddenCount})";
             int hw2 = Gfx.TextWidth(g, hiddenToggle, _f.Small);
             var hr = new Rectangle(right - hw2 - S(14), y - S(5), hw2 + S(14), S(24));
-            if (hr.Contains(_mouse)) Gfx.FillRounded(g, hr, S(6), Theme.SurfaceHover);
+            if (Hovered(hr)) Gfx.FillRounded(g, hr, S(6), Theme.SurfaceHover);
             Gfx.Text(g, hiddenToggle, _f.Small, Theme.Cpu, hr, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             AddHit(hr, _settings.ShowHiddenSensors ? "Leave out hidden sensors" : $"Show {hiddenCount} hidden sensors", () =>
             {
@@ -668,7 +674,7 @@ sealed class DashboardView : Control
         int samples = savedTier ? Math.Max(2, saved?.Count ?? 2)
             : minuteTier ? Math.Clamp(seconds / 60, 2, HardwareService.MinuteHistoryLength)
             : Math.Clamp(seconds * 1000 / Math.Max(100, _settings.IntervalMs), 2, HardwareService.LongHistoryLength);
-        int secondsPerSample = savedTier ? (saved?.BucketMinutes ?? 60) * 60 : minuteTier ? 60 : Math.Max(1, _settings.IntervalMs / 1000);
+        double secondsPerSample = savedTier ? (saved?.BucketMinutes ?? 60) * 60 : minuteTier ? 60 : _settings.IntervalMs / 1000.0;
         var provider = minuteTier ? MinuteHistoryProvider : HistoryProvider;
         float[] main, mainMin = Array.Empty<float>(), mainMax2 = Array.Empty<float>();
         float[]? second;
@@ -699,7 +705,7 @@ sealed class DashboardView : Control
             int cw = Gfx.TextWidth(g, label, _f.Small) + S(18);
             var chip = new Rectangle(cx - cw, y + S(10), cw, S(24));
             bool on = seconds == secs;
-            Gfx.FillRounded(g, chip, S(12), on ? Theme.WithAlpha(page.Accent, 60) : chip.Contains(_mouse) ? Theme.SurfaceHover : Theme.Bg);
+            Gfx.FillRounded(g, chip, S(12), on ? Theme.WithAlpha(page.Accent, 60) : Hovered(chip) ? Theme.SurfaceHover : Theme.Bg);
             Gfx.Text(g, label, _f.Small, on ? DashText.Text : DashText.TextDim, chip, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             AddHit(chip, $"Graph range {label}{(on ? ", selected" : "")}", () =>
             {
@@ -767,7 +773,7 @@ sealed class DashboardView : Control
                 // Ranges of an hour and more say when: the minute tier and saved history are real timelines.
                 var when = savedTier && saved != null ? saved.TimeOf(idx).ToString("ddd d MMM, HH:mm")
                     : seconds >= 3600 ? DateTime.Now.AddSeconds(-fromRight * secondsPerSample).ToString(seconds > 3600 ? "ddd HH:mm" : "HH:mm")
-                    : $"{FormatRange(fromRight * secondsPerSample)} ago";
+                    : $"{FormatRange((int)Math.Round(fromRight * secondsPerSample))} ago";
                 var lines = new List<(string, Color)>
                 {
                     (when, DashText.TextDim),
@@ -969,7 +975,7 @@ sealed class DashboardView : Control
                 if (h >= S(6)) Gfx.FillRounded(g, bar, S(3), Theme.WithAlpha(color, 90 + (int)(165 * pct)));
                 else g.FillRectangle(fill, bar);
             }
-            if (track.Contains(_mouse))
+            if (Hovered(track))
                 Gfx.Text(g, $"Thread {i + 1}: {threads[i].Value:0}%", _f.Small, DashText.Text,
                          new Rectangle(x + S(16), area.Bottom + S(4), w, S(18)));
         }
@@ -1075,7 +1081,7 @@ sealed class DashboardView : Control
         Gfx.FillRounded(g, card, S(10), Theme.Surface);
 
         var head = new Rectangle(x, y, w, headH);
-        if (head.Contains(_mouse))
+        if (Hovered(head))
         {
             using var path = Gfx.RoundedPath(head, S(10), roundBottom: collapsed);
             using var hover = new SolidBrush(Theme.SurfaceHover);
@@ -1122,7 +1128,7 @@ sealed class DashboardView : Control
                 if (ry + rowH >= _viewport.Top && ry <= _viewport.Bottom)
                 {
                     var row = new Rectangle(x + S(8), ry, w - S(16), rowH);
-                    if (row.Contains(_mouse)) Gfx.FillRounded(g, row, S(5), Theme.SurfaceHover);
+                    if (Hovered(row)) Gfx.FillRounded(g, row, S(5), Theme.SurfaceHover);
                     if (sensor.Type is SensorType.Load or SensorType.Control or SensorType.Level && sensor.Value is { } pct)
                     {
                         var bar = new Rectangle(row.Left, row.Top + S(2), (int)(row.Width * Math.Clamp(pct / 100f, 0, 1)), row.Height - S(4));
@@ -1198,7 +1204,7 @@ sealed class DashboardView : Control
             return item;
         }
 
-        menu.Items.Add(new ToolStripLabel(name) { ForeColor = Theme.TextDim, Font = new Font(menu.Font, FontStyle.Bold) });
+        menu.Items.Add(new ToolStripLabel(name) { ForeColor = Theme.TextDim, Font = _f.BodyBold });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(Item("Favourite", _settings.IsFavorite(id), () =>
         {
@@ -1278,8 +1284,15 @@ sealed class DashboardView : Control
         float maxScroll = _contentHeight - view;
         int thumbY = _viewport.Top + (int)((view - thumbH) * (_scroll / maxScroll));
         _thumb = new Rectangle(ClientSize.Width - S(8), thumbY, S(4), thumbH);
-        bool active = _draggingThumb || new Rectangle(_thumb.Left - S(6), _viewport.Top, S(14), view).Contains(_mouse);
+        bool active = _draggingThumb || Hovered(new Rectangle(_thumb.Left - S(6), _viewport.Top, S(14), view));
         Gfx.FillRounded(g, _thumb, S(2), active ? Theme.TextFaint : Theme.Border);
+    }
+
+    /// <summary>Whether the mouse is over something that lights up.</summary>
+    bool Hovered(Rectangle r)
+    {
+        _hovers.Add(r);
+        return r.Contains(_mouse);
     }
 
     void AddHit(Rectangle r, Action action, string name)
@@ -1485,9 +1498,14 @@ sealed class DashboardView : Control
         bool hitNow = _hits.Any(h => h.Rect.Contains(e.Location));
         Cursor = hitNow ? Cursors.Hand : Cursors.Default;
         // Repaint only when hover feedback can change, not on every pixel of movement.
-        if (hitNow || _hits.Any(h => h.Rect.Contains(before)) || _plot.Contains(e.Location) || _plot.Contains(before) ||
-            e.X >= ClientSize.Width - S(16) || _viewport.Contains(e.Location))
-            Invalidate();
+        if (_plot.Contains(e.Location) || _plot.Contains(before) || HoverChanged(before, e.Location)) Invalidate();
+    }
+
+    bool HoverChanged(Point from, Point to)
+    {
+        foreach (var r in _hovers)
+            if (r.Contains(from) != r.Contains(to)) return true;
+        return false;
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
@@ -1512,8 +1530,9 @@ sealed class DashboardView : Control
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
+        var before = _mouse;
         _mouse = new Point(-1, -1);
-        Invalidate();
+        if (_plot.Contains(before) || HoverChanged(before, _mouse)) Invalidate();
     }
 
     protected override void OnDpiChangedAfterParent(EventArgs e)

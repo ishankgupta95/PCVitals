@@ -164,6 +164,13 @@ sealed class PanelEditorForm : Form
         Changed(rebuild);
     }
 
+    /// <summary>From inside a change that turned out not to change anything: there is nothing to undo.</summary>
+    void DropUndoStep()
+    {
+        Working.Preset = _undo[^1].Preset;
+        _undo.RemoveAt(_undo.Count - 1);
+    }
+
     void Changed(bool rebuild)
     {
         if (_selected >= Working.Tiles.Count) _selected = Working.Tiles.Count - 1;
@@ -584,11 +591,15 @@ sealed class PanelEditorForm : Form
             Dropdown? colsBox = null, rowsBox = null;
             colsBox = Choice("Columns", cols, l.Columns - 1, i =>
             {
-                if (!PanelGrid.Resize(l, i + 1, l.Rows)) BeginInvoke(() => Refused("Move or shrink the tiles on the right first."));
+                if (PanelGrid.Resize(l, i + 1, l.Rows)) return;
+                DropUndoStep();
+                BeginInvoke(() => Refused("Move or shrink the tiles on the right first."));
             }, rebuild: true);
             rowsBox = Choice("Rows", rows, l.Rows - 1, i =>
             {
-                if (!PanelGrid.Resize(l, l.Columns, i + 1)) BeginInvoke(() => Refused("Move or shrink the tiles at the bottom first."));
+                if (PanelGrid.Resize(l, l.Columns, i + 1)) return;
+                DropUndoStep();
+                BeginInvoke(() => Refused("Move or shrink the tiles at the bottom first."));
             }, rebuild: true);
             var cell = new FlowLayoutPanel { AutoSize = true, WrapContents = false, BackColor = Theme.Rail };
             Number("W", l.CellWidth, 24, 800, v => l.CellWidth = v, "cell-w", cell);
@@ -763,7 +774,7 @@ sealed class PanelEditorForm : Form
             }
             if (i == names.Count - 1)
             {
-                var entry = SensorPicker.Pick(this, _latest, _settings);
+                var entry = SensorPicker.Pick(this, _latest, _settings, "Choose a reading for this tile", "Choose");
                 if (entry == null)
                 {
                     reading.SelectedIndex = current;
@@ -917,6 +928,7 @@ sealed class PanelEditorForm : Form
         {
             _item = item;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.Selectable, true);
+            SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
             Size = new Size(148, 38);
             Margin = new Padding(0, 0, 0, 4);
             Cursor = Cursors.Hand;
@@ -998,6 +1010,7 @@ sealed class EditorCanvas : Control
         _editor = editor;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint |
                  ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
         TabStop = true;
         AllowDrop = true;
         AccessibleRole = AccessibleRole.Diagram;
@@ -1183,6 +1196,11 @@ sealed class EditorCanvas : Control
         if (!_dragging && Math.Abs(dx) + Math.Abs(dy) < SystemInformation.DragSize.Width) return;
         _dragging = true;
         int index = _editor.Selected;
+        if (index < 0 || index >= L.Tiles.Count) // deleted (Delete, Undo) while being dragged
+        {
+            CancelDrag();
+            return;
+        }
         if (L.FreePlacement)
         {
             var (r, gx, gy) = FreeTarget(index, dx / _scale, dy / _scale);
@@ -1261,8 +1279,9 @@ sealed class EditorCanvas : Control
         base.OnMouseUp(e);
         var grip = _grip;
         _grip = Grip.None;
-        if (!_dragging || grip == Grip.None || _preview is not { } target)
+        if (!_dragging || grip == Grip.None || _preview is not { } target || _editor.Selected < 0 || _editor.Selected >= L.Tiles.Count)
         {
+            _dragging = false;
             ClearPreview();
             return;
         }
@@ -1279,6 +1298,20 @@ sealed class EditorCanvas : Control
             System.Media.SystemSounds.Beep.Play();
         _editor.PositionChanged();
         ClearPreview();
+    }
+
+    void CancelDrag()
+    {
+        _grip = Grip.None;
+        _dragging = false;
+        ClearPreview();
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        // Alt+Tab or a message box took the mouse: no button-up is coming. (After a normal release there is nothing left to cancel.)
+        if (!Capture && _grip != Grip.None && MouseButtons == MouseButtons.None) CancelDrag();
     }
 
     void ClearPreview()

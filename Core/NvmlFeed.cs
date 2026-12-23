@@ -16,6 +16,14 @@ sealed class NvmlFeed
 
     readonly Dictionary<string, Reading> _latest = new();
     Process? _child;
+    /// <summary>Counts helpers, so a late line from one that was stopped isn't taken for the current one's.</summary>
+    int _generation;
+    long _startedAt, _retryAt;
+    int _quickExits;
+    /// <summary>The clock and the helper's command line; swapped by the tests.</summary>
+    internal Func<long> Now = () => Environment.TickCount64;
+    internal Func<ProcessStartInfo> Command = () => new ProcessStartInfo(Environment.ProcessPath!, $"--nvml-feed {Environment.ProcessId}");
+    internal int Starts { get; private set; }
 
     public bool TryGet(string gpuName, out Reading reading)
     {
@@ -24,25 +32,42 @@ sealed class NvmlFeed
 
     public void SetWanted(bool wanted, bool hasNvidia)
     {
-        if (wanted && hasNvidia && _child is not { HasExited: false }) Start();
-        else if (!wanted && _child != null) Stop();
+        if (!wanted)
+        {
+            if (_child != null) Stop();
+            return;
+        }
+        if (_child is { HasExited: false }) return;
+        if (_child != null)
+        {
+            // It ended by itself. Without a working NVML it does so at once, every time: wait longer and longer (up to
+            // ten minutes) before trying again, instead of starting a process at every refresh.
+            long now = Now();
+            _quickExits = now - _startedAt < 60_000 ? _quickExits + 1 : 0;
+            _retryAt = now + Math.Min(600_000, 5_000L << Math.Min(_quickExits, 7));
+            Stop();
+        }
+        if (hasNvidia && Now() >= _retryAt) Start();
     }
 
     void Start()
     {
-        lock (_latest) _latest.Clear();
+        int generation;
+        lock (_latest)
+        {
+            _latest.Clear();
+            generation = ++_generation;
+        }
+        _startedAt = Now();
+        Starts++;
         try
         {
-            var p = new Process
-            {
-                StartInfo = new ProcessStartInfo(Environment.ProcessPath!, $"--nvml-feed {Environment.ProcessId}")
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                },
-            };
-            p.OutputDataReceived += (_, e) => Parse(e.Data);
+            var info = Command();
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            info.RedirectStandardOutput = true;
+            var p = new Process { StartInfo = info };
+            p.OutputDataReceived += (_, e) => Parse(e.Data, generation);
             p.Start();
             p.BeginOutputReadLine();
             _child = p;
@@ -50,6 +75,7 @@ sealed class NvmlFeed
         catch
         {
             _child = null;
+            _retryAt = Now() + 600_000;
         }
     }
 
@@ -64,13 +90,18 @@ sealed class NvmlFeed
         }
         _child?.Dispose();
         _child = null;
-        lock (_latest) _latest.Clear();
+        lock (_latest)
+        {
+            _generation++;
+            _latest.Clear();
+        }
     }
 
-    void Parse(string? line)
+    void Parse(string? line, int generation)
     {
         if (ParseLine(line) is not { } r) return;
-        lock (_latest) _latest[r.Key] = r.Reading;
+        lock (_latest)
+            if (generation == _generation) _latest[r.Key] = r.Reading;
     }
 
     internal static (string Key, Reading Reading)? ParseLine(string? line)

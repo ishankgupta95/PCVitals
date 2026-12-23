@@ -20,6 +20,8 @@ sealed class DesktopPanel : Form
 
     /// <summary>Whether this PC can draw panels on the GPU; probed once, the first time a panel is shown.</summary>
     static readonly Lazy<bool> GpuAvailable = new(GpuSurface.Probe);
+    /// <summary>Drawing on the GPU kept failing: this panel uses the CPU until PC Vitals restarts.</summary>
+    bool _gpuFailed;
     /// <summary>How the current window handle was made (decided when it is created).</summary>
     bool _gpu;
     GpuPanelHost? _host;
@@ -29,7 +31,7 @@ sealed class DesktopPanel : Form
     string? _gpuStaticKey;
     Size _gpuSize;
 
-    bool WantsGpu => Layout is { Accelerated: true } && GpuAvailable.Value;
+    bool WantsGpu => Layout is { Accelerated: true } && !_gpuFailed && GpuAvailable.Value;
     Snapshot? _snap;
     string? _signature;
     Point _pos, _origin;
@@ -39,7 +41,7 @@ sealed class DesktopPanel : Form
     bool _mouseDown, _dragging;
     Point _downScreen, _downPos;
 
-    public PanelLayout Layout { get; private set; }
+    public new PanelLayout Layout { get; private set; }
     /// <summary>The real panel in settings while <see cref="Layout"/> is a merged scene copy (see <see cref="SceneSwitcher.Merge"/>); null otherwise.</summary>
     public PanelLayout? Home { get; set; }
     /// <summary>A tile was clicked: the dashboard page for its device.</summary>
@@ -249,10 +251,17 @@ sealed class DesktopPanel : Form
         {
             _host = new GpuPanelHost(Handle);
             // A new GPU device has no still layer: make it again on the UI thread.
-            _host.StaticLost += () => BeginInvoke(() =>
+            _host.StaticLost += () => OnUiThread(() =>
             {
                 _gpuStaticKey = null;
                 Redraw(force: true);
+            });
+            _host.GaveUp += () => OnUiThread(() =>
+            {
+                if (_gpuFailed) return;
+                Program.Log("Drawing the panel on the GPU keeps failing; drawing it on the CPU instead (without animation).");
+                _gpuFailed = true;
+                Apply(Layout);
             });
         }
 
@@ -276,8 +285,16 @@ sealed class DesktopPanel : Form
         });
     }
 
+    /// <summary>From the render thread. The window may be going away: then there is nothing to do.</summary>
+    void OnUiThread(Action action)
+    {
+        try { BeginInvoke(action); }
+        catch (InvalidOperationException) { }
+    }
+
     void HidePanel()
     {
+        EndDrag();
         _clock.Enabled = false;
         _signature = null;
         _gpuStaticKey = null;
@@ -416,6 +433,22 @@ sealed class DesktopPanel : Form
         if (Math.Abs(wa.Bottom - (p.Y + size.Height)) < snap) p.Y = wa.Bottom - size.Height;
         _pos = p;
         Native.SetWindowPos(Handle, IntPtr.Zero, p.X, p.Y, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | 0x0004 /* NOZORDER */);
+    }
+
+    /// <summary>Forgets a press or drag whose button-up will never come (the panel was hidden, or something else took the mouse).</summary>
+    void EndDrag()
+    {
+        if (!_mouseDown) return;
+        bool moved = _dragging;
+        _mouseDown = _dragging = false;
+        Cursor = Cursors.Default;
+        if (moved) SavePosition();
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture && MouseButtons == MouseButtons.None) EndDrag();
     }
 
     protected override void OnMouseUp(MouseEventArgs e)

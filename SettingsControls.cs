@@ -48,6 +48,7 @@ sealed class ToggleSwitch : Control
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint |
                  ControlStyles.SupportsTransparentBackColor | ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
         Size = new Size(42, 22);
         Cursor = Cursors.Hand;
         TabStop = true;
@@ -119,6 +120,7 @@ sealed class Card : Control
         _glyph = glyph;
         _accessory = accessory;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
         BackColor = Theme.Surface;
         Size = new Size(600, 64);
         Margin = new Padding(0, 0, 0, 4);
@@ -245,7 +247,7 @@ sealed class Card : Control
 /// </summary>
 sealed class Dropdown : Control
 {
-    readonly string[] _items;
+    string[] _items;
     int _selected;
     bool _hover;
 
@@ -253,6 +255,14 @@ sealed class Dropdown : Control
     public IReadOnlyList<string> Items => _items;
 
     public event EventHandler? SelectedIndexChanged;
+
+    /// <summary>Changes the choices, keeping the selected position.</summary>
+    public void SetItems(string[] items)
+    {
+        _items = items;
+        _selected = Math.Clamp(_selected, 0, Math.Max(0, items.Length - 1));
+        Invalidate();
+    }
 
     public int SelectedIndex
     {
@@ -289,6 +299,7 @@ sealed class Dropdown : Control
         _items = items;
         _selected = Math.Clamp(selected, 0, Math.Max(0, items.Length - 1));
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
         Size = new Size(width, 32);
         Cursor = Cursors.Hand;
         TabStop = true;
@@ -361,6 +372,7 @@ sealed class PillButton : Control
     {
         Text = text;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
         Cursor = Cursors.Hand;
         TabStop = true;
         var f = UiFonts.For(96);
@@ -410,6 +422,7 @@ sealed class InputBox : Control
     public InputBox(string text, string placeholder, int width, int maxLength)
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
         Size = new Size(width, 32);
         _box = new TextBox
         {
@@ -514,6 +527,7 @@ sealed class NavList : Control
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint |
                  ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
         BackColor = Theme.Rail;
         Cursor = Cursors.Hand;
         TabStop = true;
@@ -694,6 +708,7 @@ sealed class ThemeSwatch : Control
         _name = name;
         _palette = palette;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
         Size = new Size(140, 118);
         Cursor = Cursors.Hand;
         Margin = new Padding(0, 0, 12, 0);
@@ -768,6 +783,7 @@ sealed class LivePreview : Control
     {
         _render = render;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
         Size = new Size(600, height);
         Margin = new Padding(0, 0, 0, 12);
         Tag = "stretch";
@@ -830,6 +846,7 @@ sealed class ChoiceCard : Control
         _content = content;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint |
                  ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
         Size = new Size(600, 60);
         Margin = new Padding(0, 0, 0, 4);
         Cursor = Cursors.Hand;
@@ -1132,6 +1149,7 @@ sealed class PresetCard : Control
         _layout = layout;
         _snapshot = snapshot;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
         Size = new Size(204, 196);
         Cursor = Cursors.Hand;
         Margin = new Padding(0, 0, 12, 12);
@@ -1209,6 +1227,7 @@ sealed class ColorPicker : Control
         _value = value;
         _automatic = automatic;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
         Size = new Size(width, 32);
         Cursor = Cursors.Hand;
         TabStop = true;

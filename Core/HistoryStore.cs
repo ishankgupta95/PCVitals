@@ -21,6 +21,7 @@ public sealed class HistoryStore
     readonly Dictionary<string, string> _aliases = new();
     readonly DateTime[] _minuteStamps;
     int _minuteNext, _minuteStampCount;
+    /// <summary>In UTC: local time repeats an hour when daylight saving ends.</summary>
     DateTime _currentMinute;
 
     public HistoryStore(int longLength, int minuteLength)
@@ -46,7 +47,8 @@ public sealed class HistoryStore
     /// Records one sample. With a <paramref name="sourceId"/> the sample is stored under that sensor
     /// id and <paramref name="alias"/> points there; without one it is stored under the alias.
     /// </summary>
-    public void Push(string alias, float? value, string? sourceId = null)
+    /// <param name="recentOnly">Only for the short graphs: no one-minute average, and never saved to disk.</param>
+    public void Push(string alias, float? value, string? sourceId = null, bool recentOnly = false)
     {
         lock (_history)
         {
@@ -64,6 +66,7 @@ public sealed class HistoryStore
             }
             if (!_history.TryGetValue(key, out var ring)) _history[key] = ring = new Ring(_longLength);
             ring.Add(value ?? float.NaN);
+            if (recentOnly) return;
             if (value is { } v && float.IsFinite(v))
             {
                 var acc = _minuteAcc.GetValueOrDefault(key);
@@ -86,13 +89,16 @@ public sealed class HistoryStore
     /// </summary>
     public void RollMinute(DateTime now)
     {
-        var minute = new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, 0, now.Kind);
+        now = now.ToUniversalTime();
+        var minute = new DateTime(now.Ticks - now.Ticks % TimeSpan.TicksPerMinute, DateTimeKind.Utc);
         if (_currentMinute == default)
         {
             _currentMinute = minute;
             return;
         }
-        if (minute <= _currentMinute) return; // same minute, or the clock went back
+        // The same minute, or the clock was corrected by a moment. Set back further, carry on from the new time:
+        // waiting until it catches up would record nothing until then.
+        if (minute <= _currentMinute && _currentMinute - minute < TimeSpan.FromMinutes(2)) return;
         var closed = _currentMinute;
         List<MinuteSummary> summaries;
         lock (_history)
@@ -100,14 +106,14 @@ public sealed class HistoryStore
             CloseMinute(closed, _minuteAcc);
             _minuteAcc.Clear();
             // Asleep, or the app was busy: those minutes have no readings.
-            int missed = (int)Math.Min(_minuteLength, (minute - closed).TotalMinutes - 1);
+            int missed = (int)Math.Clamp((minute - closed).TotalMinutes - 1, 0, _minuteLength);
             for (int i = 1; i <= missed; i++) CloseMinute(minute.AddMinutes(-(missed - i + 1)), null);
             summaries = new List<MinuteSummary>(_summaryAcc.Count);
             foreach (var (key, s) in _summaryAcc) summaries.Add(new MinuteSummary(key, (float)(s.Sum / s.Count), s.Min, s.Max));
             _summaryAcc.Clear();
         }
         _currentMinute = minute;
-        if (summaries.Count > 0) MinuteClosed?.Invoke(closed, summaries);
+        if (summaries.Count > 0) MinuteClosed?.Invoke(closed.ToLocalTime(), summaries);
     }
 
     void CloseMinute(DateTime minute, Dictionary<string, (double Sum, int Count)>? acc)
@@ -117,7 +123,7 @@ public sealed class HistoryStore
                 if (!_minutes.ContainsKey(key)) _minutes[key] = new Ring(_minuteLength);
         foreach (var (key, ring) in _minutes)
             ring.Add(acc != null && acc.TryGetValue(key, out var a) && a.Count > 0 ? (float)(a.Sum / a.Count) : float.NaN);
-        _minuteStamps[_minuteNext] = minute;
+        _minuteStamps[_minuteNext] = minute.ToLocalTime();
         _minuteNext = (_minuteNext + 1) % _minuteLength;
         _minuteStampCount = Math.Min(_minuteStampCount + 1, _minuteLength);
     }
@@ -154,7 +160,7 @@ public sealed class HistoryStore
                 _minuteStampCount = Math.Min(_minuteStampCount + 1, _minuteLength);
             }
             // The next refresh closes this (empty) minute and marks the time the app was off as gaps.
-            _currentMinute = range.TimeOf(last).AddMinutes(1);
+            _currentMinute = range.TimeOf(last).ToUniversalTime().AddMinutes(1);
         }
     }
 

@@ -116,14 +116,14 @@ sealed class SensorPicker : Form
 
     public SensorEntry? Picked { get; private set; }
 
-    SensorPicker(Func<Snapshot?> latest, AppSettings settings)
+    SensorPicker(Func<Snapshot?> latest, AppSettings settings, string title, string accept)
     {
         _latest = latest;
         _settings = settings;
         SuspendLayout();
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
-        Text = "Add a sensor to the taskbar";
+        Text = title;
         Font = new Font("Segoe UI", 9.75f);
         BackColor = Theme.Bg;
         ForeColor = Theme.Text;
@@ -171,7 +171,7 @@ sealed class SensorPicker : Form
             if (!_moving) SkipHeader(1);
         };
 
-        var add = new PillButton("Add to taskbar", Accept, 140) { Accent = true, Location = new Point(296, 548), Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
+        var add = new PillButton(accept, Accept, 140) { Accent = true, Location = new Point(296, 548), Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
         var cancel = new PillButton("Cancel", Close, 96) { Location = new Point(444, 548), Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
         Controls.AddRange(new Control[] { _search, _list, add, cancel });
         ResumeLayout(false);
@@ -292,9 +292,9 @@ sealed class SensorPicker : Form
     }
 
     /// <summary>The sensor chosen, or null when cancelled.</summary>
-    public static SensorEntry? Pick(IWin32Window? owner, Func<Snapshot?> latest, AppSettings settings)
+    public static SensorEntry? Pick(IWin32Window? owner, Func<Snapshot?> latest, AppSettings settings, string title, string accept)
     {
-        using var picker = new SensorPicker(latest, settings);
+        using var picker = new SensorPicker(latest, settings, title, accept);
         return picker.ShowDialog(owner) == DialogResult.OK ? picker.Picked : null;
     }
 }

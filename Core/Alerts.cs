@@ -96,19 +96,26 @@ public sealed class AlertEngine
 {
     sealed class State
     {
-        public DateTime? Since;
+        /// <summary>When the condition began and when it last fired, on the steady clock.</summary>
+        public TimeSpan? Since, FiredAt;
+        /// <summary>When it last fired, for display.</summary>
         public DateTime? LastFired;
         public bool Active;
     }
 
     readonly Dictionary<string, State> _states = new();
 
-    public List<AlertEvent> Evaluate(IReadOnlyList<AlertRule> rules, DateTime now, Func<AlertRule, float?> valueOf)
+    /// <param name="now">Shown with the alert.</param>
+    /// <param name="steady">
+    /// Time that only moves forward (since Windows started), for durations and cooldowns: the clock on the wall jumps when
+    /// daylight saving starts or ends, or when it is set. Left out, <paramref name="now"/> is used.
+    /// </param>
+    public List<AlertEvent> Evaluate(IReadOnlyList<AlertRule> rules, DateTime now, Func<AlertRule, float?> valueOf, TimeSpan? steady = null)
     {
-        lock (_states) return EvaluateLocked(rules, now, valueOf);
+        lock (_states) return EvaluateLocked(rules, now, steady ?? TimeSpan.FromTicks(now.Ticks), valueOf);
     }
 
-    List<AlertEvent> EvaluateLocked(IReadOnlyList<AlertRule> rules, DateTime now, Func<AlertRule, float?> valueOf)
+    List<AlertEvent> EvaluateLocked(IReadOnlyList<AlertRule> rules, DateTime now, TimeSpan steady, Func<AlertRule, float?> valueOf)
     {
         var events = new List<AlertEvent>();
         foreach (var rule in rules)
@@ -122,7 +129,7 @@ public sealed class AlertEngine
             }
             if (rule.IsTriggered(v))
             {
-                s.Since ??= now;
+                s.Since ??= steady;
             }
             else if (rule.IsClear(v))
             {
@@ -135,9 +142,10 @@ public sealed class AlertEngine
                 continue;
             }
             // Between the threshold and the margin: keep whatever state we were in.
-            if (s.Since is not { } since || now - since < TimeSpan.FromSeconds(rule.DurationSeconds)) continue;
-            if (s.LastFired is { } last && now - last < TimeSpan.FromMinutes(rule.CooldownMinutes)) continue;
+            if (s.Since is not { } since || steady - since < TimeSpan.FromSeconds(rule.DurationSeconds)) continue;
+            if (s.FiredAt is { } last && steady - last < TimeSpan.FromMinutes(rule.CooldownMinutes)) continue;
             s.LastFired = now;
+            s.FiredAt = steady;
             s.Active = true;
             events.Add(new AlertEvent(rule, true, v, now));
         }
@@ -169,6 +177,7 @@ public sealed class AlertLog
         try
         {
             _entries = File.Exists(path) ? System.Text.Json.JsonSerializer.Deserialize<List<Entry>>(File.ReadAllText(path)) ?? new() : new();
+            _entries.RemoveAll(e => e == null!);
         }
         catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or UnauthorizedAccessException)
         {
@@ -205,7 +214,8 @@ public sealed class AlertLog
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-            File.WriteAllText(_path, System.Text.Json.JsonSerializer.Serialize(_entries));
+            File.WriteAllText(_path + ".tmp", System.Text.Json.JsonSerializer.Serialize(_entries));
+            File.Move(_path + ".tmp", _path, overwrite: true); // swapped in, so a power cut can't leave half a file
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

@@ -50,11 +50,12 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
     WidgetKind? _alertPage;
     Action? _balloonClick;
 
-    public TrayContext(AppSettings settings, bool isAdmin)
+    public TrayContext(AppSettings settings, bool isAdmin, bool openDashboard)
     {
         _settings = settings;
         _isAdmin = isAdmin;
 
+        Startup.Step("creating the dashboard window");
         _dash = new DashboardForm(settings, isAdmin) { HistoryProvider = _hw.GetHistory, MinuteHistoryProvider = _hw.GetMinuteHistory };
         _ = _dash.Handle; // create the window now so we can marshal sensor updates onto the UI thread
         _dash.RestartAsAdminRequested += RestartElevated;
@@ -80,6 +81,7 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
             }
             else
             {
+                _dash.Rest();
                 _longRange = null; // the 7 d / 30 d data is only kept while the dashboard is open
                 Native.TrimWorkingSet();
             }
@@ -87,6 +89,7 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         _dash.VisibleChanged += (_, _) => DashboardShownChanged();
         _dash.Resize += (_, _) => DashboardShownChanged();
 
+        Startup.Step("creating the taskbar strip and tray icon");
         _menu = BuildMenu();
         _panelMenu = BuildPanelMenu();
         _widget = new TaskbarWidget(settings, _menu) { LightTaskbar = _taskbarLight };
@@ -96,6 +99,7 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         _dash.FormClosed += (_, _) => Exit();
         SyncIcons();
 
+        Startup.Step("finishing the setup");
         _hotkeys.Pressed += () => ToggleDashboard(null, fromHotkey: true);
         ApplyHotkey();
         Theme.Changed += OnThemeChanged;
@@ -107,6 +111,7 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         {
             if (_exiting || _widget.IsDisposed) return;
             NoticeSlowStart();
+            CheckForUpdatesIfDue();
             _placementTimer.Interval = _widget.CheckPlacement() ? 150 : 1000;
             foreach (var extra in _extraWidgets.Values) extra.CheckPlacement();
             foreach (var panel in _panels) panel.CheckPlacement();
@@ -115,9 +120,15 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         };
         _placementTimer.Start();
         _awayWatcher = new AwayWatcher(_away);
+        Startup.Step("showing the desktop panels");
         SyncPanels();
-        // Pictures from panels that were since deleted or changed.
-        PanelImages.Prune(_settings.Panels);
+        // Pictures from panels that were since deleted or changed. Settings that couldn't be read say nothing about which are used.
+        if (_settings.LoadProblem == null) PanelImages.Prune(_settings.Panels);
+        if (_isAdmin)
+        {
+            if (_settings.LoadProblem == null) AdminApprovals.Tidy(_settings.AlertRules);
+            Task.Run(Autostart.Repair);
+        }
 
         Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         ListenForExitSignal();
@@ -129,12 +140,13 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
             try { _dash.BeginInvoke(SavePowerCalibration); }
             catch (InvalidOperationException) { }
         };
+        Startup.Step("opening the saved history");
         ApplyHistory(seed: true);
         ApplyLatency();
         // Alerts are judged on the poll thread (cheap); their actions run on the UI thread.
         _hw.AddConsumer(new SnapshotConsumer(snap =>
         {
-            var events = _alertEngine.Evaluate(Volatile.Read(ref _alertRules), snap.Time, r => r.ValueIn(snap));
+            var events = _alertEngine.Evaluate(Volatile.Read(ref _alertRules), snap.Time, r => r.ValueIn(snap), TimeSpan.FromMilliseconds(Environment.TickCount64));
             if (events.Count == 0 || _exiting) return;
             try { _dash.BeginInvoke(() => OnAlerts(events, snap)); }
             catch (InvalidOperationException) { }
@@ -147,14 +159,15 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         }));
         _hw.Start();
         ListenForShowSignal();
-        if (_settings.FirstRun)
+        // The strip hides with an auto-hiding taskbar and Windows 11 puts new tray icons behind the ^ arrow, so a start by
+        // hand that opened no window looked like nothing happened. Posted: it runs once messages are being handled.
+        Startup.Step("opening the dashboard");
+        _dash.BeginInvoke(() =>
         {
-            // The strip only appears with the first reading and Windows 11 hides new tray icons, so the very first
-            // start would otherwise look like nothing happened.
-            _settings.Save();
-            _dash.BeginInvoke(() => ShowDashboard());
-        }
-        Program.Log("Started; the tray icon is up.");
+            if (openDashboard && !_exiting) ShowDashboard();
+            Startup.Done();
+            Program.Log(openDashboard ? "Started; the dashboard is open." : "Started in the background.");
+        });
     }
 
     // ---- Slow or stuck start ----------------------------------------------------------------
@@ -172,6 +185,58 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         ShowNotification("Still waiting for the sensors",
                          $"PC Vitals is running, but hasn't had a reading yet ({_hw.Stage}). The taskbar stats appear after the first one.",
                          ToolTipIcon.Warning, null, () => ShowDashboard());
+    }
+
+    // ---- Things to tell the user once ---------------------------------------------------------
+
+    /// <summary>The settings couldn't be read, so everything looks different: say why. False when nothing was wrong.</summary>
+    bool NoticeSettingsProblem()
+    {
+        if (_settings.LoadProblem is not { } problem) return false;
+        ShowNotification("PC Vitals started with default settings", problem, ToolTipIcon.Warning, null, () => OpenSettings("general"));
+        return true;
+    }
+
+    /// <summary>Alerts that may not do what they are set to until they are approved (see <see cref="AdminApprovals"/>).</summary>
+    bool NoticeUnapprovedAlerts()
+    {
+        if (!_isAdmin || !_settings.AlertRules.Any(r => r.Enabled && AdminApprovals.Wants(r) && !AdminApprovals.IsApproved(r))) return false;
+        ShowNotification("An alert needs your approval",
+                         "An alert is set to run a program as administrator, but that program isn't approved on this PC (or has changed). Click here, open the alert and save it.",
+                         ToolTipIcon.Warning, null, () => OpenSettings("alerts"));
+        return true;
+    }
+
+    long _nextUpdateLook = Environment.TickCount64 + 60_000;
+
+    /// <summary>Once a day, if the user switched it on: asks GitHub for the newest version and announces each one once.</summary>
+    void CheckForUpdatesIfDue()
+    {
+        if (!_settings.CheckForUpdates || Environment.TickCount64 < _nextUpdateLook) return;
+        _nextUpdateLook = Environment.TickCount64 + 3600_000; // failed (no network, say): again in an hour
+        if (!UpdateCheck.IsDue(_settings, DateTime.UtcNow)) return;
+        Task.Run(async () =>
+        {
+            try
+            {
+                var latest = await UpdateCheck.LatestAsync();
+                BeginInvokeSafe(() =>
+                {
+                    if (_exiting) return;
+                    _settings.UpdateCheckedUtc = DateTime.UtcNow;
+                    bool announce = UpdateCheck.ShouldAnnounce(_settings, latest, UpdateCheck.Current);
+                    if (announce) _settings.UpdateAnnounced = latest.ToString(3);
+                    _settings.Save();
+                    if (announce)
+                        ShowNotification($"PC Vitals {latest.ToString(3)} is available", $"You have {UpdateCheck.Current.ToString(3)}. Click here to open the download page.",
+                                         ToolTipIcon.Info, null, UpdateCheck.OpenDownloadPage);
+                });
+            }
+            catch (Exception ex)
+            {
+                HardwareService.LogOnce("update-check", "Couldn't check for a newer version: " + ex.Message);
+            }
+        });
     }
 
     // ---- History on disk ------------------------------------------------------------------
@@ -459,7 +524,7 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         if (_snapshots == 1)
         {
             StartPowerCalibrationIfNeeded(snap);
-            NoticeMissingPawnIo();
+            if (!NoticeSettingsProblem() && !NoticeUnapprovedAlerts()) NoticeMissingPawnIo();
         }
         // Favourites are stored by id; their keys come from a snapshot (drives appear in the second).
         if (_snapshots <= 2) ApplyToService();
@@ -663,6 +728,7 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         ApplyLatency();
         _hw.Poke();
         Fmt.Fahrenheit = _settings.Fahrenheit;
+        Vitals.IntervalMs = _settings.IntervalMs;
         DashText.Apply(_settings);
         ApplyHotkey();
         SyncIcons();
@@ -782,6 +848,10 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         var text = shown is { } v ? Math.Min(v, 999).ToString("0") : "--";
         float? level = withLabel ? null : value / max;
 
+        // Also when the number on the icon stays the same: the rest of the text (GPU, memory) may not.
+        var tip = Truncate(BuildTooltip(info.Label, s), 127);
+        if (icon.Text != tip) icon.Text = tip;
+
         // Only rebuild the HICON when what it shows actually changes.
         var key = $"{text}|{textColor.ToArgb()}|{level:0.00}|{withLabel}|{_taskbarLight}";
         if (!force && _hIcons.TryGetValue(metric, out var cur) && cur.Key == key) return;
@@ -791,8 +861,6 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         icon.Icon = Icon.FromHandle(hIcon);
         if (_hIcons.TryGetValue(metric, out var old)) TrayIconRenderer.Destroy(old.Handle);
         _hIcons[metric] = (hIcon, key);
-
-        icon.Text = Truncate(BuildTooltip(info.Label, s), 127);
     }
 
     static string BuildTooltip(string? label, Summary? s)
@@ -951,7 +1019,8 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         };
         _autostartItem.Click += (_, _) => ToggleAutostart();
         menu.Items.Add(_autostartItem);
-        menu.Opening += (_, _) => { if (_isAdmin) _autostartItem.Checked = Autostart.IsEnabled(); };
+        // Asking Task Scheduler takes a moment; the menu opens right away and the tick follows.
+        menu.Opening += (_, _) => RefreshAutostartItem();
 
         if (!_isAdmin)
             menu.Items.Add(new ToolStripMenuItem("Restart as administrator", null, (_, _) => RestartElevated()));
@@ -1107,20 +1176,32 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         }
     }
 
-    void ToggleAutostart()
+    void RefreshAutostartItem()
+    {
+        if (!_isAdmin) return;
+        Task.Run(() =>
+        {
+            bool on = Autostart.IsEnabled();
+            BeginInvokeSafe(() => _autostartItem.Checked = on);
+        });
+    }
+
+    void ToggleAutostart() => Task.Run(() =>
     {
         bool ok = Autostart.IsEnabled() ? Autostart.Disable() : Autostart.Enable();
-        if (!ok)
-            MessageBox.Show("Couldn't update the startup task.", "PC Vitals", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        _autostartItem.Checked = Autostart.IsEnabled();
-    }
+        BeginInvokeSafe(() =>
+        {
+            RefreshAutostartItem();
+            if (!ok) MessageBox.Show("Couldn't update the startup task.", "PC Vitals", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        });
+    });
 
     void RestartElevated()
     {
         try
         {
             Program.ReleaseSingleInstance();
-            Process.Start(new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas" });
+            Process.Start(new ProcessStartInfo(Environment.ProcessPath!, Startup.OpenArg) { UseShellExecute = true, Verb = "runas" });
             Exit();
         }
         catch (System.ComponentModel.Win32Exception)

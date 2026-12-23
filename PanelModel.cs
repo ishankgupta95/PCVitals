@@ -299,6 +299,8 @@ static class PanelGrid
     /// <summary>The smallest tile in free placement, at 100 %.</summary>
     public const int MinFreeSize = 16;
     public const int MaxColumns = 12, MaxRows = 24;
+    /// <summary>The largest free-placement panel, at 100 %, and the most tiles a layout from a file may have.</summary>
+    public const int MaxSize = 8000, MaxTiles = 500;
 
     /// <summary>The panel's size in pixels at <paramref name="scale"/>.</summary>
     public static Size PanelSize(PanelLayout l, float scale) => l.FreePlacement
@@ -350,6 +352,79 @@ static class PanelGrid
                 if (a.IntersectsWith(l.Tiles[j].Cells)) problems.Add($"tile {i} ({Describe(l.Tiles[i])}) overlaps tile {j} ({Describe(l.Tiles[j])})");
         }
         return problems;
+    }
+
+    /// <summary>
+    /// Makes a layout from a file safe to show: sizes within what the editor allows, no missing parts, every tile inside the
+    /// panel. A layout the editor made is left as it is.
+    /// </summary>
+    public static void Repair(PanelLayout l)
+    {
+        static T Known<T>(T value, T otherwise) where T : struct, Enum => Enum.IsDefined(value) ? value : otherwise;
+
+        if (string.IsNullOrEmpty(l.Id)) l.Id = Guid.NewGuid().ToString("N");
+        l.Name ??= "Panel";
+        l.Mode = Known(l.Mode, PanelMode.Desktop);
+        l.SceneTrigger = Known(l.SceneTrigger, default);
+        l.SceneThreshold = Math.Clamp(l.SceneThreshold, 1, 100);
+        l.Scale = Math.Clamp(l.Scale, 25, 400);
+        l.Columns = Math.Clamp(l.Columns, 1, MaxColumns);
+        l.Rows = Math.Clamp(l.Rows, 1, MaxRows);
+        l.CellWidth = Math.Clamp(l.CellWidth, 24, 800);
+        l.CellHeight = Math.Clamp(l.CellHeight, 16, 800);
+        l.Gap = Math.Clamp(l.Gap, 0, 60);
+        l.Padding = Math.Clamp(l.Padding, 0, 80);
+        l.Width = Math.Clamp(l.Width, MinFreeSize, MaxSize);
+        l.Height = Math.Clamp(l.Height, MinFreeSize, MaxSize);
+
+        var s = l.Style ??= new PanelStyle();
+        s.FontFamily = string.IsNullOrWhiteSpace(s.FontFamily) ? "Segoe UI" : s.FontFamily;
+        s.BackgroundOpacity = Math.Clamp(s.BackgroundOpacity, 0, 100);
+        s.TileOpacity = Math.Clamp(s.TileOpacity, 0, 100);
+        s.CornerRadius = Math.Clamp(s.CornerRadius, 0, 100);
+        s.TileBorderWidth = Math.Clamp(s.TileBorderWidth, 1, 8);
+        s.FrameRate = Math.Clamp(s.FrameRate, 10, 60);
+        s.GradientAngle %= 360;
+        s.TileBorder = Known(s.TileBorder, default);
+        s.BackgroundFit = Known(s.BackgroundFit, default);
+        s.Gradient = Known(s.Gradient, default);
+        s.Motion = Known(s.Motion, PanelMotion.Smooth);
+
+        l.Tiles ??= new();
+        l.Tiles.RemoveAll(t => t == null!);
+        if (l.Tiles.Count > MaxTiles) l.Tiles.RemoveRange(MaxTiles, l.Tiles.Count - MaxTiles);
+        foreach (var t in l.Tiles)
+        {
+            t.Kind = Known(t.Kind, default);
+            t.Visuals &= PanelVisual.Label | PanelVisual.Number | PanelVisual.Bar | PanelVisual.Ring | PanelVisual.Graph;
+            t.BarDirection = Known(t.BarDirection, default);
+            t.BarStyle = Known(t.BarStyle, default);
+            t.GaugeStyle = Known(t.GaugeStyle, default);
+            t.ImageFit = Known(t.ImageFit, PanelImageFit.Fit);
+            t.GraphSeconds = Math.Clamp(t.GraphSeconds, 10, 3600);
+            t.FontSize = Math.Clamp(t.FontSize, 10, 500);
+            if (t.Decimals is { } decimals) t.Decimals = Math.Clamp(decimals, 0, 6);
+            if (t.Max is { } max && !(max > 0 && float.IsFinite(max))) t.Max = null;
+            t.Thresholds?.RemoveAll(x => x == null! || float.IsNaN(x.Value));
+            if (l.FreePlacement)
+            {
+                t.Width = Math.Clamp(t.Width, MinFreeSize, l.Width);
+                t.Height = Math.Clamp(t.Height, MinFreeSize, l.Height);
+                t.X = Math.Clamp(t.X, 0, l.Width - t.Width);
+                t.Y = Math.Clamp(t.Y, 0, l.Height - t.Height);
+            }
+            else
+            {
+                t.ColumnSpan = Math.Clamp(t.ColumnSpan, 1, l.Columns);
+                t.RowSpan = Math.Clamp(t.RowSpan, 1, MaxRows);
+                (t.Width, t.Height) = (Math.Clamp(t.Width, MinFreeSize, MaxSize), Math.Clamp(t.Height, MinFreeSize, MaxSize));
+            }
+        }
+        if (l.FreePlacement || Problems(l).Count == 0) return;
+        Pack(l);
+        if (l.Rows <= MaxRows) return;
+        l.Rows = MaxRows;
+        l.Tiles.RemoveAll(t => t.Row + t.RowSpan > MaxRows);
     }
 
     static string Describe(PanelTile t) => t.Source ?? t.Sensor?.SensorName ?? t.Kind.ToString();
@@ -674,26 +749,26 @@ static class PanelSources
             "cpu" => new("CPU", s.CpuLoad, PanelUnit.Percent, Theme.Cpu, "cpu", 100, "cpu"),
             "cputemp" => new("CPU TEMP", s.CpuTemp, PanelUnit.Temp, Theme.Cpu, "cputemp", 100, "cpu"),
             "cpupower" => new("CPU POWER", s.CpuPower, PanelUnit.Watts, Theme.Cpu, "cpupower", null, "cpu"),
-            "cpuclock" => new("CPU CLOCK", s.CpuClock, PanelUnit.Clock, Theme.Cpu, null, null, "cpu"),
-            "cpufan" => new("CPU FAN", s.CpuFanRpm, PanelUnit.Rpm, Theme.Cpu, null, null, "board"),
+            "cpuclock" => new("CPU CLOCK", s.CpuClock, PanelUnit.Clock, Theme.Cpu, "cpuclock", null, "cpu"),
+            "cpufan" => new("CPU FAN", s.CpuFanRpm, PanelUnit.Rpm, Theme.Cpu, "cpufan", null, "board"),
             "gpu" or "igpu" => gpu == null ? null : new(src == "igpu" ? "iGPU" : "GPU", gpuAwake ? gpu.Load : null, PanelUnit.Percent, gpuAccent, "gpu:" + gpu.Id, 100, gpuPage),
             "gputemp" or "igputemp" => gpu == null ? null : new(src == "igputemp" ? "iGPU TEMP" : "GPU TEMP", gpu.Temp, PanelUnit.Temp, gpuAccent, "gputemp:" + gpu.Id, 100, gpuPage),
-            "gpuhotspot" => gpu?.HotSpot == null ? null : new("HOT SPOT", gpu.HotSpot, PanelUnit.Temp, gpuAccent, null, 110, gpuPage),
+            "gpuhotspot" => gpu?.HotSpot == null ? null : new("HOT SPOT", gpu.HotSpot, PanelUnit.Temp, gpuAccent, "gpuhotspot:" + gpu.Id, 110, gpuPage),
             "gpupower" => gpu == null ? null : new("GPU POWER", gpu.Power, PanelUnit.Watts, gpuAccent, "gpupower:" + gpu.Id,
                                                    gpu.Power is { } w && gpu.PowerLimitPct is > 1 and var pct ? w / pct * 100 : null, gpuPage),
-            "gpuclock" => gpu == null ? null : new("GPU CLOCK", gpu.CoreClock, PanelUnit.Clock, gpuAccent, null, null, gpuPage),
+            "gpuclock" => gpu == null ? null : new("GPU CLOCK", gpu.CoreClock, PanelUnit.Clock, gpuAccent, "gpuclock:" + gpu.Id, null, gpuPage),
             "gpuvram" => gpu?.VramTotalMb is not { } total ? null
-                : new("VRAM", gpu.VramUsedMb is { } used ? used / total * 100 : null, PanelUnit.Percent, gpuAccent, null, 100, gpuPage,
+                : new("VRAM", gpu.VramUsedMb is { } used ? used / total * 100 : null, PanelUnit.Percent, gpuAccent, "gpuvram:" + gpu.Id, 100, gpuPage,
                       Text: gpu.VramUsedMb is { } u ? $"{u / 1024:0.0} GB" : null),
-            "gpufan" => gpu?.FanRpm == null ? null : new("GPU FAN", gpu.FanRpm, PanelUnit.Rpm, gpuAccent, null, null, gpuPage),
+            "gpufan" => gpu?.FanRpm == null ? null : new("GPU FAN", gpu.FanRpm, PanelUnit.Rpm, gpuAccent, "gpufan:" + gpu.Id, null, gpuPage),
             "ram" => s.RamTotalGb == null ? null : new("MEMORY", s.RamLoad, PanelUnit.Percent, Theme.Ram, "ram", 100, "memory"),
-            "ramused" => s.RamTotalGb is not { } totalGb ? null : new("MEMORY", s.RamUsedGb, PanelUnit.Gigabytes, Theme.Ram, null, totalGb, "memory"),
+            "ramused" => s.RamTotalGb is not { } totalGb ? null : new("MEMORY", s.RamUsedGb, PanelUnit.Gigabytes, Theme.Ram, "ramused", totalGb, "memory"),
             "power" => new("POWER", s.TotalPower, PanelUnit.Watts, Theme.Power, "power", null, "cpu"),
             "netdown" => new("DOWNLOAD", s.NetDown, PanelUnit.Rate, Theme.Net, "netdown", null, "network"),
             "netup" => new("UPLOAD", s.NetUp, PanelUnit.Rate, Theme.Net, "netup", null, "network"),
             "ping" => s.Ping is not { } ping ? null : new("PING", ping.AvgMs, PanelUnit.Ms, Theme.Net, "ping", null, "network"),
             "chipset" => new("CHIPSET", s.ChipsetTemp ?? s.SystemTemp, PanelUnit.Temp, Theme.Board, "chipset", 100, "board"),
-            "vrm" => new("VRM", s.VrmTemp, PanelUnit.Temp, Theme.Board, null, 110, "board"),
+            "vrm" => new("VRM", s.VrmTemp, PanelUnit.Temp, Theme.Board, "vrm", 110, "board"),
             "disk" => s.Disks.Count == 0 ? null : new("DRIVES", s.Disks.Select(d => d.Temp).DefaultIfEmpty(null).Max(), PanelUnit.Temp, Theme.Storage, "disk", 100,
                                                      "disk:" + s.Disks[0].Id),
             "battery" => s.Battery == null ? null : new("BATTERY", s.Battery.Charge, PanelUnit.Percent, Theme.Good, "battery", 100, "battery"),

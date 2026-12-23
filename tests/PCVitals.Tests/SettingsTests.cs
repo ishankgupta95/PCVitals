@@ -24,21 +24,31 @@ public sealed class SettingsTests : IDisposable
     }
 
     [Fact]
-    public void Only_the_very_first_start_counts_as_the_first_run()
-    {
-        var s = AppSettings.LoadFrom(FilePath);
-        Assert.True(s.FirstRun);
-        s.SaveTo(FilePath);
-        Assert.DoesNotContain("FirstRun", File.ReadAllText(FilePath));
-        Assert.False(AppSettings.LoadFrom(FilePath).FirstRun);
-    }
-
-    [Fact]
     public void Corrupt_file_gives_defaults_instead_of_crashing()
     {
         File.WriteAllText(FilePath, "{ this is not json");
         var s = AppSettings.LoadFrom(FilePath);
         Assert.True(s.WidgetEnabled);
+    }
+
+    [Fact]
+    public void Null_lists_in_the_file_dont_stop_the_start()
+    {
+        File.WriteAllText(FilePath, """{ "Version": 5, "WidgetItems": null, "TrayMetrics": null, "Collapsed": null, "GpuPowerPerPercent": null, "Panels": null, "Hotkey": null }""");
+        var s = AppSettings.LoadFrom(FilePath);
+        Assert.Equal(AppSettings.DefaultWidgetItems().Count, s.WidgetItems.Count);
+        Assert.Empty(s.TrayMetrics);
+        Assert.Equal("Off", s.Hotkey);
+    }
+
+    [Fact]
+    public void An_unreadable_file_is_kept_for_a_look()
+    {
+        File.WriteAllText(FilePath, "{ cut off");
+        AppSettings.LoadFrom(FilePath).SaveTo(FilePath);
+        Assert.Equal("{ cut off", File.ReadAllText(FilePath + ".bad"));
+        Assert.Equal(AppSettings.CurrentVersion, AppSettings.LoadFrom(FilePath).Version);
+        Assert.False(File.Exists(FilePath + ".tmp"));
     }
 
     [Fact]

@@ -342,6 +342,15 @@ public sealed class PanelTests : IDisposable
         panel.GpuHost!.SimulateDeviceLoss();
         Assert.True(Pump(() => panel.GpuHost.SurfacesMade == 2 && panel.DrawCount > draws), "surface remade and redrawn after the loss");
         Assert.True(panel.Visible);
+
+        // When it never works again, the panel is drawn on the CPU instead of staying blank.
+        panel.GpuHost.SimulateDeviceLoss(times: 6);
+        Assert.True(Pump(() => panel.GpuHost == null), "gave up on the GPU");
+        draws = panel.DrawCount;
+        panel.Redraw(force: true);
+        Assert.True(panel.Visible);
+        Assert.Null(panel.GpuHost);
+        Assert.Equal(draws + 1, panel.DrawCount);
     }
 
     [Fact]

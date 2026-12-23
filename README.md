@@ -74,7 +74,8 @@ every detail, so [suggestions](../../issues/new/choose) are welcome.
 - **Background gradients**: linear (in any of eight directions) or radial, from the background colour to a second
   colour of your choice.
 - **Background picture** from Settings → Desktop panel → Background (or the layout editor), filled, fitted,
-  stretched, tiled or centred. An **animated GIF** plays on the panel (drawn by the graphics card, with Motion on):
+  stretched, tiled or centred. Photos are turned the right way up, and very large ones are scaled down when added.
+  Pictures no panel uses any more are kept for 30 days. An **animated GIF** plays on the panel (drawn by the graphics card, with Motion on):
   it is decoded once, kept as GPU frames (at most 64 MB: pictures smaller than the panel stay at their own size, and
   very large ones drop every other frame or shrink) and paced by the frame rate. With Motion off, or with classic
   CPU drawing, it shows its first frame.
@@ -93,7 +94,8 @@ every detail, so [suggestions](../../issues/new/choose) are welcome.
   - **Pause when away** (on by default, per panel): while the screen is locked or the display is off, the panel
     stops drawing altogether and lets go of the graphics card, then redraws the moment you unlock or the display
     comes back. Readings keep being collected. A dimmed display still counts as visible.
-  - Turn off "Draw with the graphics card" to go back to the classic CPU drawing (no animations).
+  - Turn off "Draw with the graphics card" to go back to the classic CPU drawing (no animations). If drawing on the
+    graphics card keeps failing, the panel switches to it by itself until the next start.
 - **Scenes** (Settings → Desktop panel → Scenes): a panel can switch to another panel's layout while the PC is
   busy, and back when it calms down: a quiet look for the desktop and big numbers for gaming, with nothing to touch.
   Make a second panel with the layout you want (it can stay hidden), then pick it under "Switch layout when busy".
@@ -108,7 +110,7 @@ every detail, so [suggestions](../../issues/new/choose) are welcome.
   network, motherboard, battery/PSU when present). Click a taskbar item to jump straight to its page.
 - **Big history graph** for 1, 5 or 15 minutes, 1 or 24 hours (one-minute averages), or 7 or 30 days (saved
   history, with the minimum-to-maximum range shaded behind the average), with temperature overlaid on its own
-  axis and a hover crosshair that shows the date and time.
+  axis and a hover crosshair that shows the date and time. At the fastest refresh (0.5 s) the short ranges are complete too.
 - **Saved history**: one-minute averages, minimums and maximums of the headline readings and your favourite and
   pinned sensors are kept on disk for 30 days by default (7, 30 or 90), so the graphs continue across restarts.
   About 1–2 MB a day; days older than a week are folded into 5-minute periods. Export any period as CSV, at
@@ -159,15 +161,36 @@ Sidebar navigation and setting cards, with a live preview of the taskbar strip a
 - **Alerts on any sensor**: when a reading stays above or below your limit for a while (CPU or GPU temperature,
   memory use, or any sensor: "fan below 300 RPM", "SSD above 60 °C"), show a notification (click it to open that
   device in the dashboard), play a sound, and/or run a program of your choice. Programs run as you, without
-  administrator rights, unless you tick "as administrator". Repeats at most once per interval you choose while the
+  administrator rights, unless you tick "as administrator" (see [below](#programs-an-alert-runs-as-administrator)). Repeats at most once per interval you choose while the
   reading stays there; the last 100 alerts are listed in Settings → Alerts. Add one from Settings or from a
   sensor's menu in the dashboard.
 - **Keyboard shortcut** to open the dashboard from anywhere (off by default).
 - **Primary GPU** choice on multi-GPU systems, with discrete/integrated labels.
-- **Start with Windows** without a UAC prompt at each sign-in (a scheduled task with highest privileges).
+- **Start with Windows** without a UAC prompt at each sign-in (a scheduled task with highest privileges). The task
+  runs its own copy of PC Vitals in `C:\Program Files\PC Vitals`, which other programs can't replace without
+  administrator rights. Starting a newer version updates the copy. Turning the setting off removes the
+  task and the copy.
+- **Backup and restore** (Settings → General): save every setting, alert, sensor name and panel (pictures included) to
+  one `.pcvbackup` file, and bring it back here or on another PC. Restoring and resetting both ask first, and the
+  settings from before are kept in `settings.before-reset.json`, which Restore can open too.
+- **Check for updates** (Settings → About; off by default): once a day, asks GitHub for the newest version and shows a
+  notification, once per version, with a link to the download page. It never downloads or installs anything.
+- **Copy diagnostics** (Settings → About): the version, every reading and the end of the log, ready to paste into a bug
+  report, without your user name, PC name, Wi-Fi name or the host you ping.
 
-No network access unless you turn on ping (Settings → General; off by default, and it pings your router unless
-you name another host). No telemetry. Settings live in `%APPDATA%\PCVitals\settings.json`, saved history in
+### Programs an alert runs as administrator
+
+Settings are a file any program running as you can change, so PC Vitals doesn't trust it with administrator rights.
+Saving (or testing) an alert that runs a program "as administrator" approves that program, exactly as it is now, with
+those arguments. The approval is stored where only administrators can write. If the program is replaced or updated, or the
+alert is changed some other way, it isn't run, and a notification asks you to open the alert and save it again.
+Alerts made before this version need saving once. The approval covers the program and its arguments, not other files it
+opens: if the arguments name a script, keep that script in a folder only administrators can change.
+
+### Privacy
+
+No network access unless you turn on ping (Settings → General; it pings your router unless you name another host) or
+"Check for updates" (one request a day to `api.github.com`). Both are off by default. No telemetry. Settings live in `%APPDATA%\PCVitals\settings.json`, saved history in
 `%LOCALAPPDATA%\PCVitals\history` (one file per day; it never leaves your PC).
 
 ## Requirements
@@ -201,11 +224,14 @@ publish\PCVitals.exe
 
 For a single exe that doesn't need the .NET runtime installed (much larger), use `--self-contained true`.
 
-Run the unit tests (taskbar fit rules, settings migration, GPU detection, formatting):
+Run the unit tests:
 
 ```bash
 dotnet test tests/PCVitals.Tests
 ```
+
+GitHub builds every push and pull request, runs the tests and publishes the single exe the same way
+([build.yml](.github/workflows/build.yml)).
 
 ### Using it
 
@@ -213,7 +239,7 @@ dotnet test tests/PCVitals.Tests
 |---|---|
 | Hover a taskbar item | Detail card for that component |
 | Click a taskbar item | Open the dashboard on that item's page (click the same item again to minimise it) |
-| Start PC Vitals for the first time | The dashboard opens; after that it starts quietly on the taskbar and in the tray |
+| Start PC Vitals | The dashboard opens; close it and PC Vitals carries on on the taskbar and in the tray. "Start with Windows" starts it without the dashboard |
 | Start PC Vitals while it is running | Open the running one's dashboard |
 | Click the tray icon | Open the dashboard, or bring it to the front |
 | Close the dashboard window | It hides; PC Vitals keeps running in the tray (exit from the tray menu) |
@@ -223,13 +249,19 @@ dotnet test tests/PCVitals.Tests
 | Tab / Shift+Tab, Enter in the dashboard | Move between and activate buttons, devices and tiles |
 | Click or right-click a sensor in the dashboard | Favourite, rename, hide, show on the taskbar, reset min/max |
 
+To remove PC Vitals, turn off "Start with Windows", exit it, and delete the exe, `C:\Program Files\PC Vitals`,
+`%APPDATA%\PCVitals` and `%LOCALAPPDATA%\PCVitals`.
+
 On Windows 11, new tray icons start in the overflow (`^`) menu. The taskbar strip doesn't need this, but you
 can drag the PC Vitals icon onto the taskbar if you like.
 
 ### It's in Task Manager, but I can't see it
 
-Start PC Vitals again: that opens the dashboard of the one already running. If it doesn't answer within 10 seconds you
-get a message saying so; end `PCVitals.exe` in Task Manager and start it again. The strip appears with the first
+Look behind the `^` arrow next to the clock: Windows 11 puts new tray icons there. The taskbar strip hides along with
+an auto-hiding taskbar unless you turn on Settings → Taskbar → "Keep visible when the taskbar auto-hides".
+
+Or start PC Vitals again: that opens the dashboard of the one already running. If it doesn't answer within 10 seconds you
+get a message that offers to close it and start again. The strip appears with the first
 sensor reading, so a driver that hangs holds it up. After 30 seconds without a reading PC Vitals shows a notification
 and writes what it was waiting for to `%APPDATA%\PCVitals\error.log`; please attach that file to a bug report.
 
@@ -292,13 +324,18 @@ How it stays light:
   return. A graphs panel with full motion, a moving gradient and 60 fps measured **~3.1 %** of one core in
   use against **0.0 %** while away (10 s each, test harness). Sensor polling is unaffected.
 - **Cheap process list**: top processes come from one `NtQuerySystemInformation` call per refresh (no
-  per-process handles), and only while a page that shows them is open.
+  per-process handles), and only while a page that shows them is open. Windows' per-process GPU counters are let go of
+  when the dashboard closes.
+- **Moving the mouse is cheap**: the dashboard repaints only when something under the pointer lights up or goes dark,
+  not on every movement (a repaint measured 3 to 10 ms).
+- **Failing helpers back off**: if the NVIDIA helper process can't work on a PC, it is tried less and less often (up
+  to every 10 minutes) instead of at every refresh.
 - **Efficient when idle, on time under load**: the sensor poller runs in Windows' efficiency mode (EcoQoS) so it
   doesn't raise clocks on an idle PC. Under a full load (a render, a compile) Windows let such a thread wait
   seconds for a turn, so readings froze until PC Vitals had the focus. The poller now leaves efficiency mode, at
   above-normal priority, as soon as the CPU is 75 %+ busy or a poll starts late, and returns after ten calm polls.
   With all 16 threads at 100 %, readings went from 22 of 28 arriving (gaps up to 6 s) to 27–28 of 28.
-- **Startup and footprint**: ReadyToRun (no JIT warm-up), invariant globalization (no ICU), non-concurrent
+- **Startup and footprint**: ReadyToRun (no JIT warm-up), Windows' own language support instead of the bundled one (NLS, not ICU), non-concurrent
   workstation GC with `ConserveMemory`, and the working set is trimmed after startup and whenever the dashboard
   or settings close.
 
@@ -315,20 +352,28 @@ PCVitals.exe --taskbar-report tb.txt         # taskbar geometry and how wide the
 PCVitals.exe --preview docs                  # render the README screenshots
 PCVitals.exe --write-icon PCVitals.ico      # regenerate the app icon from the logo drawing
 PCVitals.exe --replace                       # replace a running instance with this build
+PCVitals.exe --background                    # start without opening the dashboard (e.g. from your own startup shortcut)
 PCVitals.exe --no-elevate                    # skip the admin prompt (limited mode)
 ```
 
-Unexpected errors, and each start, are written to `%APPDATA%\PCVitals\error.log`. The same log notes, once, if a sensor poll fails
+Unexpected errors, and each start, are written to `%APPDATA%\PCVitals\error.log` (past 1 MB it
+becomes `error.old.log` and a new one starts). The same log notes, once, if a sensor poll fails
 or one of the memory/CPU optimisations can't be applied (for example after a LibreHardwareMonitor update), so a
 quiet loss of efficiency doesn't go unnoticed. The library version is pinned for that reason.
 
-Found a bug? Please [open an issue](../../issues/new/choose) and attach the sensor report from Settings → About.
+Found a bug? Please [open an issue](../../issues/new/choose) and paste in
+the text from Settings → About → Copy diagnostics.
 
 ## Project layout
 
 | File | What it does |
 |---|---|
 | `Core/HardwareService.cs` | Owns LibreHardwareMonitor, polls on a background thread, builds snapshots and summaries |
+| `Startup.cs` | Whether a start opens the dashboard, the wait for the administrator prompt, and the message when starting hangs |
+| `Autostart.cs` | Start with Windows: the scheduled task and the copy in Program Files that it runs |
+| `AdminApprovals.cs` | Which programs alerts may start as administrator |
+| `SettingsBackup.cs` | Backup files: settings and panel pictures in one zip |
+| `UpdateCheck.cs` / `Diagnostics.cs` | The optional update check; the text "Copy diagnostics" collects, and what it leaves out |
 | `Core/Readings.cs` / `Core/SensorCatalog.cs` | Readings with stable sensor ids, saved sensor references, and sensor lookup and search |
 | `Core/HistoryStore.cs` | Recent and one-minute history, by sensor id with aliases for the headline series |
 | `Core/HistoryArchive.cs` / `Core/HistoryRecorder.cs` | Saved history: day files, series map, loading, clean-up, and the background writer |
@@ -356,7 +401,7 @@ Found a bug? Please [open an issue](../../issues/new/choose) and attach the sens
 | `HistoryDialogs.cs` | The history export dialog |
 | `AlertEditor.cs` / `AlertActions.cs` | The alert rule editor; notification text, sounds, and starting programs without admin rights |
 | `TrayContext.cs` | App lifetime, tray icons, menu, alerts and wiring |
-| `AppSettings.cs` | Settings persistence and the start-with-Windows task |
+| `AppSettings.cs` | Settings: loading (with repair of damaged values), saving, migration |
 | `Theme.cs` | Light, dark and AMOLED palettes, and value formatting |
 | `Hotkeys.cs`, `Native.cs`, `Gfx.cs`, `TrayIconRenderer.cs` | Global shortcut, Win32 interop, drawing helpers, tray icons |
 

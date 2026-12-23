@@ -22,6 +22,8 @@ sealed class AlertEditor : Form
     readonly ToggleSwitch _notify = new(), _admin = new();
     readonly List<(string? Value, string Name)> _sounds;
     SensorKey? _sensor;
+    /// <summary>The chosen sound (null, a Windows sound, or a file); what is selected, except while a file is being picked.</summary>
+    string? _soundValue;
 
     internal AlertEditor(AlertRule rule, Func<Snapshot?> latest, AppSettings settings, Action<AlertRule> test)
     {
@@ -30,6 +32,7 @@ sealed class AlertEditor : Form
         _settings = settings;
         _test = test;
         _sensor = rule.Sensor;
+        _soundValue = rule.Sound;
         _sounds = AlertActions.Sounds.ToList();
         if (rule.Sound != null && _sounds.All(s => s.Value != rule.Sound)) _sounds.Add((rule.Sound, Path.GetFileName(rule.Sound)));
         _sounds.Add(("…", "A .wav file…"));
@@ -102,15 +105,22 @@ sealed class AlertEditor : Form
         Row("As administrator", _admin);
         Controls.Add(new Label
         {
-            Text = "Programs run as you, without administrator rights, unless this is on.",
-            AutoSize = false, Location = new Point(180, y - 8), Size = new Size(400, 20), ForeColor = Theme.TextFaint,
+            Text = "Off: the program runs as you, without administrator rights.\nOn: saving here approves this program as it is now. If its file changes later, save the alert again.",
+            AutoSize = false, Location = new Point(180, y - 8), Size = new Size(410, 62), ForeColor = Theme.TextFaint,
         });
-        _error.Location = new Point(20, 512);
+        y += 26;
+        _error.Location = new Point(20, y + 32);
         Controls.Add(_error);
 
-        var testButton = new PillButton("Test", () => { if (Collect() is { } r) _test(r); }, 90) { Location = new Point(20, 548), AccessibleName = "Test the alert's actions now" };
-        var save = new PillButton("Save", Save, 96) { Accent = true, Location = new Point(378, 548) };
-        var cancel = new PillButton("Cancel", Close, 96) { Location = new Point(484, 548) };
+        var testButton = new PillButton("Test", () =>
+        {
+            if (Collect() is not { } r) return;
+            // Pressing Test on what is shown here is the user's word, for as long as PC Vitals runs.
+            if (AdminApprovals.Wants(r) && Program.IsAdmin()) AdminApprovals.ApproveForSession(r);
+            _test(r);
+        }, 90) { Location = new Point(20, y + 62), AccessibleName = "Test the alert's actions now" };
+        var save = new PillButton("Save", Save, 96) { Accent = true, Location = new Point(378, y + 62) };
+        var cancel = new PillButton("Cancel", Close, 96) { Location = new Point(484, y + 62) };
         Controls.AddRange(new Control[] { testButton, save, cancel });
 
         _target.SelectedIndexChanged += (_, _) =>
@@ -119,6 +129,7 @@ sealed class AlertEditor : Form
             UpdateTarget(resetThreshold: true);
         };
         _sound.SelectedIndexChanged += (_, _) => PickSound();
+        ClientSize = new Size(600, y + 112);
         ResumeLayout(false);
         PerformLayout();
         // A new rule starts from what the reading is now; an existing one keeps its limit.
@@ -162,7 +173,7 @@ sealed class AlertEditor : Form
 
     void ChooseSensor()
     {
-        var entry = SensorPicker.Pick(this, _latest, _settings);
+        var entry = SensorPicker.Pick(this, _latest, _settings, "Choose a sensor to watch", "Choose");
         if (entry != null) _sensor = entry.Key;
         if (_sensor == null) _target.SelectedIndex = 0;
         UpdateTarget(resetThreshold: entry != null);
@@ -171,15 +182,24 @@ sealed class AlertEditor : Form
 
     void PickSound()
     {
-        if (_sounds[_sound.SelectedIndex].Value != "…") return;
+        if (_sounds[_sound.SelectedIndex].Value != "…")
+        {
+            _soundValue = _sounds[_sound.SelectedIndex].Value;
+            return;
+        }
         using var dialog = new OpenFileDialog { Filter = "Sound (*.wav)|*.wav", InitialDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Media") };
         if (dialog.ShowDialog(this) == DialogResult.OK)
         {
-            _rule.Sound = dialog.FileName;
-            AlertActions.PlaySound(dialog.FileName);
+            _soundValue = dialog.FileName;
+            if (_sounds.All(s => s.Value != _soundValue))
+            {
+                _sounds.Insert(_sounds.Count - 1, (_soundValue, Path.GetFileName(_soundValue)));
+                _sound.SetItems(_sounds.Select(s => s.Name).ToArray());
+            }
+            AlertActions.PlaySound(_soundValue);
         }
-        // Dropdown items are fixed once shown; the chosen file is picked up by Collect and listed next time.
-        _sound.SelectedIndex = Math.Max(0, _sounds.FindIndex(s => s.Value == _rule.Sound));
+        // The file just listed, or what was chosen before.
+        _sound.SelectedIndex = Math.Max(0, _sounds.FindIndex(s => s.Value == _soundValue));
     }
 
     void BrowseProgram()
@@ -217,8 +237,7 @@ sealed class AlertEditor : Form
         r.DurationSeconds = Durations[_duration.SelectedIndex];
         r.CooldownMinutes = Cooldowns[_cooldown.SelectedIndex];
         r.Notify = _notify.Checked;
-        var sound = _sounds[_sound.SelectedIndex].Value;
-        r.Sound = sound == "…" ? _rule.Sound : sound;
+        r.Sound = _soundValue;
         r.RunProgram = string.IsNullOrWhiteSpace(_program.Value) ? null : _program.Value.Trim();
         r.RunArguments = string.IsNullOrWhiteSpace(_arguments.Value) ? null : _arguments.Value.Trim();
         r.RunAsAdmin = _admin.Checked;
@@ -236,6 +255,12 @@ sealed class AlertEditor : Form
     {
         _result = Collect();
         if (_result == null) return;
+        if (AdminApprovals.Wants(_result) && Program.IsAdmin() && !AdminApprovals.Approve(_result))
+        {
+            _error.Text = "Couldn't approve that program to run as administrator.";
+            _result = null;
+            return;
+        }
         DialogResult = DialogResult.OK;
         Close();
     }

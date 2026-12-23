@@ -39,7 +39,15 @@ sealed class GpuSurface : IDisposable
     public GpuSurface(IntPtr hwnd, Size size)
     {
         _hwnd = hwnd;
-        Create(size);
+        try
+        {
+            Create(size);
+        }
+        catch
+        {
+            Dispose(); // whatever was made before the step that failed
+            throw;
+        }
     }
 
     static readonly FeatureLevel[] Levels = { FeatureLevel.Level_11_1, FeatureLevel.Level_11_0, FeatureLevel.Level_10_1, FeatureLevel.Level_10_0 };

@@ -199,7 +199,10 @@ public sealed class PanelEditorTests : IDisposable
         var kept = PanelImages.Import(source)!;
         var dropped = PanelImages.Import(source)!;
         Assert.Null(PanelImages.Import(Path.Combine(_dir, "missing.txt")));
-        PanelImages.Prune(new[] { new PanelLayout { Style = { BackgroundImage = kept } } });
+        var panels = new[] { new PanelLayout { Style = { BackgroundImage = kept } } };
+        PanelImages.Prune(panels);
+        Assert.True(File.Exists(Path.Combine(PanelImages.Dir, dropped))); // for a month, in case settings are restored
+        PanelImages.Prune(panels, TimeSpan.Zero);
         Assert.True(File.Exists(Path.Combine(PanelImages.Dir, kept)));
         Assert.False(File.Exists(Path.Combine(PanelImages.Dir, dropped)));
     }

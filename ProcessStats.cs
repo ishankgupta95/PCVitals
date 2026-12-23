@@ -99,6 +99,14 @@ sealed class ProcessStats
     public IEnumerable<Entry> TopByMemory(int n) => Apps.OrderByDescending(a => a.PrivateBytes).Take(n);
     public IEnumerable<Entry> TopByGpu(int n) => Apps.OrderByDescending(a => a.GpuPercent).ThenByDescending(a => a.CpuPercent).Take(n);
 
+    /// <summary>Nothing shows processes any more: closes the GPU counters, which Windows otherwise keeps up to date for us.</summary>
+    public void Pause()
+    {
+        _gpu.Dispose(); // opened again by the next sample
+        _lastTimestamp = 0; // the next CPU figures would otherwise cover the whole break
+        _lastCpu = new();
+    }
+
     [DllImport("ntdll.dll")]
     static extern int NtQuerySystemInformation(int infoClass, byte[] buffer, int length, out int returnLength);
 }

@@ -100,6 +100,8 @@ static class AlertActions
     /// that, the program is started by the desktop shell so it runs as the signed-in user without
     /// administrator rights. Returns an error message, or null when it started.
     /// </summary>
+    public const string NotApproved = "it needs your approval to run as administrator. Open the alert in Settings and save it.";
+
     public static string? RunProgram(AlertRule rule)
     {
         if (string.IsNullOrWhiteSpace(rule.RunProgram)) return null;
@@ -108,7 +110,13 @@ static class AlertActions
         var dir = Path.GetDirectoryName(file) ?? "";
         try
         {
-            if (rule.RunAsAdmin || !Program.IsAdmin())
+            if (rule.RunAsAdmin && Program.IsAdmin())
+            {
+                if (AdminApprovals.RunIfApproved(rule, path => Process.Start(new ProcessStartInfo(path, args) { UseShellExecute = true, WorkingDirectory = dir })?.Dispose())) return null;
+                Program.Log($"Didn't run {file} as administrator: it isn't approved, or the program has changed since.");
+                return NotApproved;
+            }
+            if (!Program.IsAdmin())
             {
                 Process.Start(new ProcessStartInfo(file, args) { UseShellExecute = true, WorkingDirectory = dir })?.Dispose();
                 return null;
@@ -131,6 +139,23 @@ static class AlertActions
 /// </summary>
 static class DesktopShell
 {
+    /// <summary>By full path: a bare name is looked for in other folders first.</summary>
+    public static readonly string Explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+
+    /// <summary>Opens a web page as the signed-in user, so the browser doesn't run as administrator.</summary>
+    public static void Open(string url)
+    {
+        try
+        {
+            if (Program.IsAdmin()) Run(url, "", "");
+            else Process.Start(new ProcessStartInfo(url) { UseShellExecute = true })?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"Couldn't open {url}: {ex.Message}");
+        }
+    }
+
     public static void Run(string file, string args, string dir)
     {
         var shellWindows = (IShellWindows)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39"))!)!;

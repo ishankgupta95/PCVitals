@@ -130,7 +130,7 @@ sealed class ExportDialog : Form
                 MessageBox.Show(this, "Nothing was saved in that period.", "PC Vitals", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{dialog.FileName}\"") { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(DesktopShell.Explorer, $"/select,\"{dialog.FileName}\"") { UseShellExecute = true });
             Close();
         }
         catch (Exception ex)

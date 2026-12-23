@@ -980,7 +980,7 @@ sealed class SettingsForm : Form
 
     void AddSensor()
     {
-        var entry = SensorPicker.Pick(this, () => _host.Latest, _s);
+        var entry = SensorPicker.Pick(this, () => _host.Latest, _s, "Add a sensor to the taskbar", "Add to taskbar");
         if (entry == null) return;
         _s.PinSensor(entry.Key, SensorFormat.DefaultLabel(_s.SensorName(entry.Id, entry.Sensor.Name)));
         BuildItemRows();
@@ -1294,13 +1294,19 @@ sealed class SettingsForm : Form
                                       i => _s.IntervalMs = intervals[i]), ""));
 
         var autostart = new ToggleSwitch { Checked = _host.IsAdmin && Autostart.IsEnabled(), Enabled = _host.IsAdmin };
+        bool revertingAutostart = false;
         autostart.CheckedChanged += (_, _) =>
         {
-            bool ok = autostart.Checked ? Autostart.Enable() : Autostart.Disable();
-            if (!ok) MessageBox.Show(this, "Couldn't update the startup task.", "PC Vitals", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (revertingAutostart) return;
+            if (autostart.Checked ? Autostart.Enable() : Autostart.Disable()) return;
+            // Show what Windows has, not what was asked for.
+            revertingAutostart = true;
+            autostart.Checked = !autostart.Checked;
+            revertingAutostart = false;
+            MessageBox.Show(this, "Couldn't update the startup task.", "PC Vitals", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         };
         p.Controls.Add(new Card("Start with Windows",
-                                _host.IsAdmin ? "Starts with administrator rights at sign-in, without a UAC prompt each time."
+                                _host.IsAdmin ? "Starts with administrator rights at sign-in, without a UAC prompt each time. Windows starts a copy in Program Files, which other programs can't replace without your permission."
                                               : "Restart PC Vitals as administrator to change this.", autostart, ""));
 
         var hotkeys = Hotkeys.Choices;
@@ -1313,13 +1319,31 @@ sealed class SettingsForm : Form
         p.Controls.Add(new Card("Wi-Fi signal on the taskbar", "Shows the Wi-Fi signal strength as the NET item's main value while you're on Wi-Fi. The network name, signal and link speed are always on the dashboard's Network page.",
                                 Toggle(_s.NetShowsWifi, v => _s.NetShowsWifi = v), ""));
         var host = new InputBox(_s.PingHost, "Router (default gateway)", 200, 253) { FieldName = "Host to ping" };
-        host.TextChanged += (_, _) =>
+        // Applied once typing stops (or the field is left), so half a name is never pinged.
+        var typing = new System.Windows.Forms.Timer { Interval = 1200 };
+        void ApplyHost()
         {
+            typing.Stop();
+            if (_s.PingHost == host.Value.Trim()) return;
             _s.PingHost = host.Value.Trim();
             Changed();
+        }
+        typing.Tick += (_, _) => ApplyHost();
+        host.TextChanged += (_, _) => { typing.Stop(); typing.Start(); };
+        host.Leave += (_, _) => ApplyHost();
+        host.FieldKeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) ApplyHost(); };
+        host.Disposed += (_, _) =>
+        {
+            if (typing.Enabled) // closed right after typing
+            {
+                _s.PingHost = host.Value.Trim();
+                _s.Save();
+                _host.SettingsChanged();
+            }
+            typing.Dispose();
         };
         p.Controls.Add(new Card("Measure latency (ping)",
-                                "Off by default: it's the only thing PC Vitals sends over the network. Pings once every 5 seconds and shows the average, jitter and loss on the Network page (and can raise alerts). Leave the host empty to ping your router, so nothing leaves your local network.",
+                                "Off by default: PC Vitals sends nothing over the network unless you ask it to. Pings once every 5 seconds and shows the average, jitter and loss on the Network page (and can raise alerts). Leave the host empty to ping your router, so nothing leaves your local network.",
                                 new AccessoryRow(host, Toggle(_s.PingEnabled, v => _s.PingEnabled = v)), ""));
 
         p.Controls.Add(Section("History"));
@@ -1353,16 +1377,66 @@ sealed class SettingsForm : Form
             }),
             delete), ""));
 
-        p.Controls.Add(Section("Reset"));
-        p.Controls.Add(new Card("Reset all settings", "Restores the default taskbar layout, alerts and appearance.", new PillButton("Reset…", () =>
+        p.Controls.Add(Section("Backup and reset"));
+        p.Controls.Add(new Card("Back up settings", "Saves every setting, your alerts, sensor names and desktop panels (with their pictures) to one file, to keep or to take to another PC. Saved history isn't included.",
+                                new AccessoryRow(new PillButton("Back up…", BackUpSettings), new PillButton("Restore…", RestoreSettings) { AccessibleName = "Restore settings from a backup" }), "\uE74E"));
+        p.Controls.Add(new Card("Reset all settings", "Puts everything back to how it was when first installed, desktop panels, alerts and sensor names included.", new PillButton("Reset…", () =>
         {
-            if (MessageBox.Show(this, "Reset all PC Vitals settings to their defaults?", "PC Vitals", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
-            var fresh = AppSettings.CreateDefault();
-            foreach (var prop in typeof(AppSettings).GetProperties().Where(x => x.CanWrite)) prop.SetValue(_s, prop.GetValue(fresh));
-            Changed();
-            // Rebuild so every control shows the defaults.
-            BeginInvoke(() => _host.ReopenSettings("general"));
+            if (MessageBox.Show(this, "Reset all PC Vitals settings to their defaults?\n\nThis also removes your desktop panels, alerts, favourites and sensor names. " +
+                                      "The current settings are kept in settings.before-reset.json, which Restore can bring back.",
+                                "PC Vitals", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+            ReplaceSettings(AppSettings.CreateDefault());
         }), ""));
+    }
+
+    /// <summary>Puts other settings in place of the current ones, which are kept in a file first.</summary>
+    void ReplaceSettings(AppSettings other)
+    {
+        _s.SaveTo(AppSettings.BeforeResetPath);
+        _s.CopyFrom(other);
+        Changed();
+        // Rebuild so every control shows them.
+        BeginInvoke(() => _host.ReopenSettings("general"));
+    }
+
+    void BackUpSettings()
+    {
+        using var dialog = new SaveFileDialog
+        {
+            FileName = $"PC Vitals {DateTime.Now:yyyy-MM-dd}{SettingsBackup.Extension}",
+            Filter = SettingsBackup.SaveFilter,
+            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            SettingsBackup.Save(_s, dialog.FileName);
+            MessageBox.Show(this, "Your settings were backed up to\n" + dialog.FileName, "PC Vitals", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(this, "Couldn't save the backup: " + ex.Message, "PC Vitals", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    void RestoreSettings()
+    {
+        using var dialog = new OpenFileDialog { Filter = SettingsBackup.OpenFilter, Title = "Restore settings" };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        try
+        {
+            var restored = SettingsBackup.Load(dialog.FileName);
+            int admin = restored.AlertRules.Count(r => AdminApprovals.Wants(r) && !AdminApprovals.IsApproved(r));
+            if (MessageBox.Show(this, $"Replace all current settings with the ones in {Path.GetFileName(dialog.FileName)}?\n\n" +
+                                      "The current settings are kept in settings.before-reset.json, which Restore can bring back." +
+                                      (admin == 0 ? "" : $"\n\n{admin} alert{(admin == 1 ? " runs a program" : "s run programs")} as administrator. That stays off until you open the alert and save it."),
+                                "PC Vitals", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            ReplaceSettings(restored);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(this, ex.Message, "Couldn't restore the settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     // ---- About ------------------------------------------------------------------------------
@@ -1387,7 +1461,14 @@ sealed class SettingsForm : Form
             catch { }
         }) { Accent = true }, ""));
 
+        var latest = new PillButton("Check now", () => { }, 110) { AccessibleName = "Check for a newer version now" };
+        var updates = new Card("Check for updates", UpdateText, new AccessoryRow(latest, Toggle(_s.CheckForUpdates, v => _s.CheckForUpdates = v)), "\uE895");
+        latest.Click += async (_, _) => await CheckForUpdates(latest);
+        p.Controls.Add(updates);
+
         p.Controls.Add(Section("Files"));
+        p.Controls.Add(new Card("Copy diagnostics", "For reporting a problem: the version, Windows, every sensor reading and the end of the log, copied as text to paste. Your user name, PC name and Wi-Fi name are left out. Nothing is sent.",
+                                CopyDiagnosticsButton(), "\uE8C8"));
         var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PCVitals");
         p.Controls.Add(new Card("Settings and logs", dir, new AccessoryRow(
             new PillButton("Open folder", () => Process.Start(new ProcessStartInfo(dir) { UseShellExecute = true })),
@@ -1400,9 +1481,63 @@ sealed class SettingsForm : Form
         p.Controls.Add(new Card("PawnIO", "Signed driver used for CPU and motherboard sensors.", null, ""));
     }
 
+    const string UpdateText = "When on, asks GitHub once a day whether there is a newer version and tells you; nothing is downloaded or installed. Off by default, as PC Vitals doesn't use the internet unless you ask it to.";
+
+    async Task CheckForUpdates(PillButton button)
+    {
+        if (!button.Enabled) return;
+        button.Enabled = false;
+        string message;
+        bool newer = false;
+        try
+        {
+            var latest = await UpdateCheck.LatestAsync();
+            _s.UpdateCheckedUtc = DateTime.UtcNow;
+            _s.Save();
+            newer = latest > UpdateCheck.Current;
+            message = newer ? $"PC Vitals {latest.ToString(3)} is available (you have {UpdateCheck.Current.ToString(3)}). Open the download page?"
+                            : $"You have the newest version ({UpdateCheck.Current.ToString(3)}).";
+        }
+        catch (Exception ex) when (ex is System.Net.Http.HttpRequestException or OperationCanceledException or IOException)
+        {
+            message = "Couldn't ask GitHub for the newest version: " + ex.Message;
+        }
+        if (IsDisposed) return;
+        button.Enabled = true;
+        button.Invalidate();
+        if (MessageBox.Show(this, message, "PC Vitals", newer ? MessageBoxButtons.YesNo : MessageBoxButtons.OK, MessageBoxIcon.Information) == DialogResult.Yes)
+            UpdateCheck.OpenDownloadPage();
+    }
+
+    PillButton CopyDiagnosticsButton()
+    {
+        PillButton button = null!;
+        button = new PillButton("Copy", async () =>
+        {
+            if (!button.Enabled) return;
+            button.Enabled = false;
+            button.Text = "Collecting…";
+            button.Invalidate();
+            var text = await Task.Run(Diagnostics.Collect);
+            if (IsDisposed) return;
+            try
+            {
+                Clipboard.SetText(text);
+                button.Text = "Copied";
+            }
+            catch (ExternalException) // another program is holding the clipboard
+            {
+                button.Text = "Try again";
+            }
+            button.Enabled = true;
+            button.Invalidate();
+        }, 110) { AccessibleName = "Copy diagnostics" };
+        return button;
+    }
+
     static string SelfUsage()
     {
-        var proc = Process.GetCurrentProcess();
+        using var proc = Process.GetCurrentProcess();
         double cpu = proc.TotalProcessorTime.TotalMilliseconds / Math.Max(1, (DateTime.Now - proc.StartTime).TotalMilliseconds) * 100 / Environment.ProcessorCount;
         return $"{cpu:0.00}% CPU on average  ·  {proc.PrivateMemorySize64 / 1048576.0:0} MB memory";
     }
@@ -1429,7 +1564,7 @@ sealed class SettingsForm : Form
                 MessageBox.Show(this, "There's no history yet: one-minute averages start building up a minute after PC Vitals starts.",
                                 "PC Vitals", MessageBoxButtons.OK, MessageBoxIcon.Information);
             else
-                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{dialog.FileName}\"") { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(DesktopShell.Explorer, $"/select,\"{dialog.FileName}\"") { UseShellExecute = true });
         }
         catch (Exception ex)
         {
@@ -1450,7 +1585,7 @@ sealed class SettingsForm : Form
         {
             using var proc = Process.Start(new ProcessStartInfo(Environment.ProcessPath!) { ArgumentList = { "--dump", dialog.FileName }, UseShellExecute = false })!;
             proc.WaitForExit(15000);
-            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{dialog.FileName}\"") { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(DesktopShell.Explorer, $"/select,\"{dialog.FileName}\"") { UseShellExecute = true });
         }
         catch (Exception ex)
         {

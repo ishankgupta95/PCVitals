@@ -1,0 +1,39 @@
+name: Build and test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build
+        run: dotnet build tests/PCVitals.Tests -c Release
+      - name: Test
+        run: dotnet test tests/PCVitals.Tests -c Release --no-build --logger "console;verbosity=normal" --blame-hang-timeout 5m
+      # The way a release is built, so a change that only breaks the single exe is noticed too.
+      - name: Publish the single exe
+        run: dotnet publish PCVitals.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish
+      # A release is PCVitals.exe alone, so it has to start without the files published next to it.
+      - name: Start the exe on its own
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory alone | Out-Null
+          Copy-Item publish/PCVitals.exe alone
+          $p = Start-Process alone/PCVitals.exe '--write-icon', 'alone/icon.ico' -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw 'It did not finish' }
+          if (-not (Test-Path alone/icon.ico)) { throw "It failed with exit code $($p.ExitCode)" }

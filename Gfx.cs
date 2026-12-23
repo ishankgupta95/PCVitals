@@ -30,13 +30,16 @@ sealed class UiFonts
             BodyBold = Px(strong, 12.5f, strongStyle),
             Small = Px(family, 11.5f),
             Label = Px(family, 10.5f, FontStyle.Bold),
-            Icon = Px("Segoe Fluent Icons", 14),
+            Icon = Px(IconFamily, 14),
             Heading = Px(strong, 21, strongStyle),
-            IconLarge = Px("Segoe Fluent Icons", 18),
+            IconLarge = Px(IconFamily, 18),
         };
         Cache[(dpi, family)] = f;
         return f;
     }
+
+    /// <summary>Windows 11's icon font, or Windows 10's, which has the same icons at the same codes.</summary>
+    static string IconFamily => Installed("Segoe Fluent Icons") ? "Segoe Fluent Icons" : "Segoe MDL2 Assets";
 
     static readonly Dictionary<string, bool> Families = new(StringComparer.OrdinalIgnoreCase);
 

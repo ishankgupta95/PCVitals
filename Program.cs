@@ -77,9 +77,19 @@ static class Program
 
         bool admin = IsAdmin();
         bool replace = args.Contains("--replace");
+        bool quiet = Startup.IsQuiet(args, Startup.StartedByScheduler());
+        // Before the first window (the start itself may need to show one): WinForms refuses these afterwards.
+        ApplicationConfiguration.Initialize();
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) => LogError(e.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => LogError(e.ExceptionObject as Exception);
 
         if (!AcquireSingleInstance())
         {
+            if (!replace && quiet) return 0;
+            if (!replace && Startup.OtherVersionRunning() is { } other)
+                replace = MessageBox.Show($"PC Vitals {other} is already running. Close it and start this version ({Application.ProductVersion.Split('+')[0]}) instead?",
+                                          "PC Vitals", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
             if (!replace)
             {
                 switch (ShowRunningInstance(TimeSpan.FromSeconds(10)))
@@ -87,20 +97,31 @@ static class Program
                     case RunningInstance.Shown: return 0;
                     case RunningInstance.NoAnswer:
                         Log("Started again, but the running PC Vitals didn't answer.");
-                        ApplicationConfiguration.Initialize();
-                        MessageBox.Show("PC Vitals is already running, but it isn't answering. It may be stuck, or an older version.\n\n" +
-                                        "End PCVitals.exe in Task Manager (Details tab), then start it again. If this keeps happening, please report it " +
-                                        "and attach this file:\n" + LogPath, "PC Vitals", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        return 1;
+                        replace = MessageBox.Show("PC Vitals is already running, but it isn't answering. Close it and start again?\n\n" +
+                                                  "If this keeps happening, please report it and attach this file:\n" + LogPath,
+                                                  "PC Vitals", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
+                        if (!replace) return 1;
+                        break;
                 }
                 // It exited meanwhile and we hold the lock now: start normally.
             }
-            else
+            if (replace)
             {
-                // An elevated instance's kernel objects can only be signalled from another elevated process.
-                if (!admin) return Relaunch(elevated: true, args) ? 0 : 1;
+                // An elevated instance can only be signalled or ended from another elevated process.
+                if (!admin && !args.Contains("--no-elevate"))
+                    return Relaunch(elevated: true, args.Append("--replace").Append(quiet ? Startup.BackgroundArg : Startup.OpenArg).Distinct().ToArray()) ? 0 : 1;
                 SignalExit();
-                if (!WaitForSingleInstance(TimeSpan.FromSeconds(8))) return 1;
+                if (!WaitForSingleInstance(TimeSpan.FromSeconds(8)))
+                {
+                    Startup.EndOthers();
+                    if (!WaitForSingleInstance(TimeSpan.FromSeconds(5)))
+                    {
+                        Log("Couldn't close the running PC Vitals.");
+                        if (!quiet)
+                            MessageBox.Show("The running PC Vitals couldn't be closed. Restarting Windows will end it.", "PC Vitals", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return 1;
+                    }
+                }
             }
         }
 
@@ -110,20 +131,34 @@ static class Program
         {
             ReleaseSingleInstance();
             Log("Asking for administrator rights.");
-            if (Relaunch(elevated: true, Array.Empty<string>())) return 0;
+            var restart = new[] { quiet ? Startup.BackgroundArg : Startup.OpenArg };
+            if (Startup.Elevate(() => Relaunch(elevated: true, restart), TimeSpan.FromSeconds(5))) return 0;
             if (!AcquireSingleInstance()) return 0;
         }
 
-        ApplicationConfiguration.Initialize();
-        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-        Application.ThreadException += (_, e) => LogError(e.Exception);
-        AppDomain.CurrentDomain.UnhandledException += (_, e) => LogError(e.ExceptionObject as Exception);
-        Log($"Starting {Application.ProductVersion} on Windows {Environment.OSVersion.Version}, {(admin ? "administrator" : "limited mode")}.");
+        Startup.Watch(TimeSpan.FromSeconds(20));
+        Log($"Starting {Application.ProductVersion} on Windows {Environment.OSVersion.Version}, {(admin ? "administrator" : "limited mode")}, {(quiet ? "in the background" : "opening the dashboard")}.");
+        Startup.Step("reading the settings");
         var settings = AppSettings.Load();
         Theme.Apply(settings.ColorTheme);
         Fmt.Fahrenheit = settings.Fahrenheit;
+        Vitals.IntervalMs = settings.IntervalMs;
         DashText.Apply(settings);
-        Application.Run(new TrayContext(settings, admin));
+        Startup.AllowTaskbarCreated();
+        TrayContext context;
+        try
+        {
+            context = new TrayContext(settings, admin, openDashboard: !quiet);
+        }
+        catch (Exception ex)
+        {
+            Startup.Done();
+            LogError(ex);
+            MessageBox.Show($"PC Vitals couldn't start: {ex.Message}\n\nPlease report it and attach this file:\n{LogPath}", "PC Vitals", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            KillIfStillRunning(TimeSpan.FromSeconds(5));
+            return 1;
+        }
+        Application.Run(context);
         ReleaseSingleInstance();
         return 0;
     }
@@ -283,15 +318,21 @@ static class Program
         }
     }
 
-    static void LogError(Exception? ex) => Log(ex?.ToString() ?? "unknown error");
+    /// <summary>Each error once: one in a timer or a redraw would otherwise be written again every second.</summary>
+    static void LogError(Exception? ex) => HardwareService.LogOnce("app:" + ex?.GetType().Name + ex?.StackTrace, ex?.ToString() ?? "unknown error");
 
-    static readonly string LogPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PCVitals", "error.log");
+    public static readonly string LogPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PCVitals", "error.log");
+
+    /// <summary>What was in the log before it was last started afresh.</summary>
+    public static readonly string OldLogPath = Path.ChangeExtension(LogPath, ".old.log");
+    const long MaxLog = 1 << 20;
 
     public static void Log(string message)
     {
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
+            if (new FileInfo(LogPath) is { Exists: true, Length: > MaxLog }) File.Move(LogPath, OldLogPath, overwrite: true);
             File.AppendAllText(LogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}\n\n");
         }
         catch
@@ -964,6 +1005,7 @@ static class Program
                      ("settings-taskbar.png", "taskbar", ThemeMode.Dark), ("settings-panel.png", "panel", ThemeMode.Dark),
                      ("settings-appearance.png", "appearance", ThemeMode.Dark),
                      ("settings-graphics-light.png", "graphics", ThemeMode.Light), ("settings-alerts.png", "alerts", ThemeMode.Dark),
+                     ("check-settings-general.png", "general", ThemeMode.Dark), ("check-settings-about.png", "about", ThemeMode.Dark),
                  })
         {
             Theme.Apply(mode);
@@ -989,6 +1031,14 @@ static class Program
                             new Rectangle(origin.X - form.Left, origin.Y - form.Top, client.Width, client.Height), GraphicsUnit.Pixel);
             }
             bmp.Save(Path.Combine(dir, file), ImageFormat.Png);
+            if (page is "general" or "about")
+            {
+                form.ShowAtEnd(page);
+                Application.DoEvents();
+                using var end = new Bitmap(form.Width, form.Height);
+                form.DrawToBitmap(end, new Rectangle(0, 0, form.Width, form.Height));
+                end.Save(Path.Combine(dir, $"check-settings-{page}-end.png"), ImageFormat.Png);
+            }
             if (page == "taskbar")
             {
                 // Layout check: every page must scroll far enough to show its last card in full.

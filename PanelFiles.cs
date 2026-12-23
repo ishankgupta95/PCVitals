@@ -1,3 +1,4 @@
+using System.Drawing.Imaging;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -52,10 +53,24 @@ static class PanelImages
         if (!Extensions.Contains(ext)) return null;
         try
         {
-            using (var probe = Image.FromFile(path)) { } // refuse files that don't decode
             Directory.CreateDirectory(Dir);
             var name = Guid.NewGuid().ToString("N") + ext;
-            File.Copy(path, Path.Combine(Dir, name));
+            var target = Path.Combine(Dir, name);
+            using (var picture = Image.FromFile(path)) // refuses files that don't decode
+            {
+                if (IsAnimated(picture) || Upright(picture, MaxSide()) is not { } ready) File.Copy(path, target);
+                else
+                    using (ready)
+                    {
+                        // A photo larger than any screen here: the smaller copy looks the same and takes a fraction of the memory.
+                        if (ext is ".jpg" or ".jpeg") SaveJpeg(ready, target);
+                        else
+                        {
+                            name = Path.ChangeExtension(name, ".png");
+                            ready.Save(Path.Combine(Dir, name), ImageFormat.Png);
+                        }
+                    }
+            }
             return name;
         }
         catch (Exception ex)
@@ -64,6 +79,59 @@ static class PanelImages
             return null;
         }
     }
+
+    static bool IsAnimated(Image img) =>
+        img.FrameDimensionsList.Contains(FrameDimension.Time.Guid) && img.GetFrameCount(FrameDimension.Time) > 1;
+
+    /// <summary>The longest side worth keeping: the largest display's (a panel can fill it).</summary>
+    static int MaxSide() => Math.Clamp(Screen.AllScreens.Select(s => Math.Max(s.Bounds.Width, s.Bounds.Height)).DefaultIfEmpty(0).Max(), 1920, 3840);
+
+    /// <summary>
+    /// The picture turned the way the camera noted (phones store photos sideways with a tag saying how to turn them) and
+    /// scaled down to at most <paramref name="maxSide"/>; null when it is fine as it is.
+    /// </summary>
+    internal static Bitmap? Upright(Image img, int maxSide)
+    {
+        const int orientationTag = 0x0112;
+        var turn = RotateFlipType.RotateNoneFlipNone;
+        if (img.PropertyIdList.Contains(orientationTag) && img.GetPropertyItem(orientationTag)?.Value is { Length: >= 2 } value)
+            turn = BitConverter.ToUInt16(value, 0) switch
+            {
+                2 => RotateFlipType.RotateNoneFlipX, 3 => RotateFlipType.Rotate180FlipNone, 4 => RotateFlipType.Rotate180FlipX,
+                5 => RotateFlipType.Rotate90FlipX, 6 => RotateFlipType.Rotate90FlipNone, 7 => RotateFlipType.Rotate270FlipX,
+                8 => RotateFlipType.Rotate270FlipNone, _ => RotateFlipType.RotateNoneFlipNone,
+            };
+        float k = Math.Min(1, maxSide / (float)Math.Max(img.Width, img.Height));
+        if (k >= 1 && turn == RotateFlipType.RotateNoneFlipNone) return null;
+        var size = new Size(Math.Max(1, (int)Math.Round(img.Width * k)), Math.Max(1, (int)Math.Round(img.Height * k)));
+        var result = new Bitmap(size.Width, size.Height);
+        using (var g = Graphics.FromImage(result))
+        using (var edges = new ImageAttributes())
+        {
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            edges.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY); // no half-transparent rim
+            g.DrawImage(img, new Rectangle(Point.Empty, size), 0, 0, img.Width, img.Height, GraphicsUnit.Pixel, edges);
+        }
+        result.RotateFlip(turn);
+        return result;
+    }
+
+    static void SaveJpeg(Bitmap picture, string path)
+    {
+        var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+        using var options = new EncoderParameters(1);
+        options.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 92L);
+        picture.Save(path, codec, options);
+    }
+
+    /// <summary>The picture files these panels use.</summary>
+    public static List<string> UsedBy(IEnumerable<PanelLayout> panels) =>
+        panels.SelectMany(p => p.Tiles.Select(t => t.Image).Append(p.Style.BackgroundImage)).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+    /// <summary>A name <see cref="Import"/> gives: 32 hexadecimal digits and a picture extension, so never a path.</summary>
+    public static bool IsOwnName(string name) =>
+        Extensions.Contains(Path.GetExtension(name).ToLowerInvariant()) && Guid.TryParseExact(Path.GetFileNameWithoutExtension(name), "N", out _) && Path.GetFileName(name) == name;
 
     /// <summary>The picture, or null when the file is missing or broken.</summary>
     public static Image? Get(string? name)
@@ -80,7 +148,7 @@ static class PanelImages
                 if (File.Exists(file))
                     using (var stream = new MemoryStream(File.ReadAllBytes(file)))
                     using (var loaded = Image.FromStream(stream))
-                        img = new Bitmap(loaded);
+                        img = Upright(loaded, MaxSide()) ?? new Bitmap(loaded); // pictures added by older versions weren't prepared
             }
             catch (Exception ex)
             {
@@ -90,11 +158,14 @@ static class PanelImages
         }
     }
 
-    /// <summary>Forgets loaded pictures no panel uses any more (and deletes their files).</summary>
-    public static void Prune(IEnumerable<PanelLayout> panels)
+    /// <summary>How long a picture no panel uses is kept: settings that were reset, damaged or restored can still want it back.</summary>
+    static readonly TimeSpan KeepUnused = TimeSpan.FromDays(30);
+
+    /// <summary>Forgets loaded pictures no panel uses any more, and deletes the files that haven't been used for a month.</summary>
+    public static void Prune(IEnumerable<PanelLayout> panels, TimeSpan? keepUnused = null)
     {
-        var used = panels.SelectMany(p => p.Tiles.Select(t => t.Image).Append(p.Style.BackgroundImage))
-                         .Where(n => n != null).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var used = UsedBy(panels).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var now = DateTime.UtcNow;
         lock (Cache)
             foreach (var name in Cache.Keys.Where(k => !used.Contains(k)).ToList())
             {
@@ -105,7 +176,15 @@ static class PanelImages
         {
             if (!Directory.Exists(Dir)) return;
             foreach (var file in Directory.EnumerateFiles(Dir))
-                if (!used.Contains(Path.GetFileName(file))) File.Delete(file);
+            {
+                // The file's date says when it was last seen in use.
+                var age = now - File.GetLastWriteTimeUtc(file);
+                if (!used.Contains(Path.GetFileName(file)))
+                {
+                    if (age >= (keepUnused ?? KeepUnused)) File.Delete(file);
+                }
+                else if (age > TimeSpan.FromDays(1)) File.SetLastWriteTimeUtc(file, now);
+            }
         }
         catch (Exception ex)
         {
@@ -188,10 +267,10 @@ static class PanelExchange
         catch (JsonException ex) { throw new InvalidDataException("The file isn't a PC Vitals panel: " + ex.Message, ex); }
         if (file?.Layout is not { } layout || file.PcVitalsPanel < 1) throw new InvalidDataException("The file isn't a PC Vitals panel.");
         layout.Id = Guid.NewGuid().ToString("N");
-        layout.Style ??= new PanelStyle();
-        layout.Tiles ??= new();
-        layout.Tiles.RemoveAll(t => t == null!);
+        PanelGrid.Repair(layout);
         layout.Enabled = true;
+        // Another panel on the PC it came from.
+        layout.SceneId = null;
 
         // Pictures get new names, so two imports of the same file don't share (and later delete) each other's.
         var renamed = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);

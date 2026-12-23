@@ -667,6 +667,9 @@ sealed class GpuPanelHost : IDisposable
 
     /// <summary>Raised on the render thread when the still layer was lost (new GPU device) and must be sent again.</summary>
     public event Action? StaticLost;
+    /// <summary>Raised on the render thread, once, when drawing on the GPU keeps failing: the panel should be drawn another way.</summary>
+    public event Action? GaveUp;
+    const int MaxFailures = 5;
 
     public GpuPanelHost(IntPtr hwnd)
     {
@@ -697,9 +700,9 @@ sealed class GpuPanelHost : IDisposable
     internal int SurfacesMade => Volatile.Read(ref _surfacesMade);
 
     /// <summary>Tests: makes the next frame fail the way a lost GPU (driver reset, sleep) does.</summary>
-    internal void SimulateDeviceLoss()
+    internal void SimulateDeviceLoss(int times = 1)
     {
-        Interlocked.Exchange(ref _failNext, 1);
+        Interlocked.Exchange(ref _failNext, times);
         _wake.Set();
     }
 
@@ -758,19 +761,20 @@ sealed class GpuPanelHost : IDisposable
                     continue;
                 }
                 moving = renderer.Draw(surface);
-                if (Interlocked.Exchange(ref _failNext, 0) == 1) throw new InvalidOperationException("simulated GPU loss (test)");
+                if (Volatile.Read(ref _failNext) > 0 && Interlocked.Decrement(ref _failNext) >= 0) throw new InvalidOperationException("simulated GPU loss (test)");
                 if (!surface.Present()) throw new InvalidOperationException("GPU device lost");
                 failures = 0;
             }
             catch (Exception ex)
             {
                 // Device lost (driver update, sleep, GPU reset): start again with a new device and still layer.
-                Program.Log("Panel GPU drawing failed, recreating the device: " + ex.Message);
+                HardwareService.LogOnce("panel-gpu:" + ex.Message, "Panel GPU drawing failed, recreating the device: " + ex.Message);
                 renderer.ReleaseDevice();
                 surface?.Dispose();
                 surface = null;
                 moving = false;
-                if (++failures <= 5) StaticLost?.Invoke();
+                if (++failures <= MaxFailures) StaticLost?.Invoke();
+                else if (failures == MaxFailures + 1) GaveUp?.Invoke();
                 continue;
             }
 

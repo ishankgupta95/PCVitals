@@ -103,6 +103,9 @@ sealed class DashboardForm : Form
     }
 
     /// <summary>Repaints with data that arrived in the background (e.g. saved history).</summary>
+    /// <summary>The window was closed or minimised: stop what only it needs.</summary>
+    public void Rest() => _view.Rest();
+
     public void RefreshView() => _view.Invalidate();
 
     /// <summary>Re-reads theme colours and text settings after they changed.</summary>
@@ -138,10 +141,14 @@ sealed class DashboardForm : Form
         _view.Focus();
     }
 
+    /// <summary>Whether enough of the title bar is on a display to see the window and drag it (displays get unplugged or moved).</summary>
+    internal static bool Reachable(Rectangle window, IEnumerable<Rectangle> displays) =>
+        displays.Any(d => Rectangle.Intersect(d, new Rectangle(window.Left, window.Top, window.Width, 32)) is { Width: >= 120, Height: >= 16 });
+
     void Place(Point anchor)
     {
         MinimumSize = MinimumFor((int)MonitorDpi(anchor), Screen.FromPoint(anchor));
-        if (ParseBounds(_settings.DashboardBounds) is { } saved && Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(saved)))
+        if (ParseBounds(_settings.DashboardBounds) is { } saved && Reachable(saved, Screen.AllScreens.Select(s => s.WorkingArea)))
         {
             Bounds = saved;
         }

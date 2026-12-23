@@ -17,19 +17,31 @@ public sealed record WifiStatus(Guid Interface, string Ssid, int SignalPercent, 
 public static class Wlan
 {
     static IntPtr _handle;
-    static bool _unavailable;
+    static long _retryAt;
 
     /// <summary>Connected interfaces, or empty when there is no Wi-Fi (or its service isn't running).</summary>
     public static List<WifiStatus> Query()
     {
         var result = new List<WifiStatus>();
-        if (_unavailable) return result;
-        if (_handle == IntPtr.Zero && WlanOpenHandle(2, IntPtr.Zero, out _, out _handle) != 0)
+        if (_handle == IntPtr.Zero)
         {
-            _unavailable = true; // no WLAN service (typical on desktops without Wi-Fi)
+            if (Environment.TickCount64 < _retryAt) return result;
+            if (WlanOpenHandle(2, IntPtr.Zero, out _, out _handle) != 0)
+            {
+                // No WLAN service: typical without Wi-Fi, but it may also still be starting. Look again in a minute.
+                _handle = IntPtr.Zero;
+                _retryAt = Environment.TickCount64 + 60_000;
+                return result;
+            }
+        }
+        if (WlanEnumInterfaces(_handle, IntPtr.Zero, out var list) != 0)
+        {
+            // The service was restarted, say: this handle won't work again.
+            WlanCloseHandle(_handle, IntPtr.Zero);
+            _handle = IntPtr.Zero;
+            _retryAt = Environment.TickCount64 + 5_000;
             return result;
         }
-        if (WlanEnumInterfaces(_handle, IntPtr.Zero, out var list) != 0) return result;
         try
         {
             int count = Marshal.ReadInt32(list);
@@ -72,6 +84,9 @@ public static class Wlan
 
     [DllImport("wlanapi.dll")]
     static extern int WlanOpenHandle(uint clientVersion, IntPtr reserved, out uint negotiatedVersion, out IntPtr handle);
+
+    [DllImport("wlanapi.dll")]
+    static extern int WlanCloseHandle(IntPtr handle, IntPtr reserved);
 
     [DllImport("wlanapi.dll")]
     static extern int WlanEnumInterfaces(IntPtr handle, IntPtr reserved, out IntPtr interfaceList);
@@ -139,7 +154,8 @@ public sealed class LatencyMonitor : IDisposable
             float? rtt = null;
             var address = _host != null ? Resolve(_host) : DefaultGateway();
             Target = _host == null ? address != null ? $"{address} (router)" : "router (not found)" : _host;
-            if (address != null)
+            // "0", "0.0.0.0" and "::" parse as addresses but can't be pinged.
+            if (address != null && !address.Equals(IPAddress.Any) && !address.Equals(IPAddress.IPv6Any))
             {
                 var reply = _ping.Send(address, 1000);
                 if (reply.Status == IPStatus.Success) rtt = reply.RoundtripTime;
@@ -150,8 +166,11 @@ public sealed class LatencyMonitor : IDisposable
                 while (_samples.Count > _window) _samples.Dequeue();
             }
         }
-        catch (Exception ex) when (ex is PingException or SocketException or InvalidOperationException)
+        catch (Exception ex)
         {
+            // This runs on a timer thread, where anything not caught ends the app. A host that can't be pinged is a lost ping.
+            if (ex is not (PingException or SocketException or ObjectDisposedException))
+                HardwareService.LogOnce("ping:" + ex.GetType().Name, $"Couldn't ping: {ex.GetType().Name}: {ex.Message}");
             lock (_samples)
             {
                 _samples.Enqueue(null);

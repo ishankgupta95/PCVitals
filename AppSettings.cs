@@ -1,7 +1,3 @@
-using System.Diagnostics;
-using System.Security;
-using System.Security.Principal;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -69,10 +65,9 @@ public sealed class AppSettings
     internal const int CurrentVersion = 5;
     static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PCVitals");
     static readonly string FilePath = Path.Combine(Dir, "settings.json");
+    /// <summary>The settings as they were before the last reset or restore.</summary>
+    internal static readonly string BeforeResetPath = Path.Combine(Dir, "settings.before-reset.json");
     internal static readonly JsonSerializerOptions Json = new() { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
-
-    /// <summary>True when there was no settings file: PC Vitals hasn't run for this user before.</summary>
-    [JsonIgnore] public bool FirstRun { get; private set; }
 
     /// <summary>0 when missing from the file, i.e. a v1 settings file.</summary>
     public int Version { get; set; }
@@ -132,10 +127,17 @@ public sealed class AppSettings
     // Network
     /// <summary>Show Wi-Fi signal strength as the NET item's main value.</summary>
     public bool NetShowsWifi { get; set; }
-    /// <summary>Ping a host every 5 s (off by default: it is the only feature that sends network traffic).</summary>
+    /// <summary>Ping a host every 5 s (off by default, like everything that sends network traffic).</summary>
     public bool PingEnabled { get; set; }
     /// <summary>Host to ping; empty for the default gateway (router).</summary>
     public string PingHost { get; set; } = "";
+
+    // Updates (see UpdateCheck)
+    /// <summary>Ask GitHub once a day whether there is a newer version. Off by default: PC Vitals doesn't use the internet unless asked to.</summary>
+    public bool CheckForUpdates { get; set; }
+    public DateTime? UpdateCheckedUtc { get; set; }
+    /// <summary>The newest version a notification was shown for, so each is announced once.</summary>
+    public string? UpdateAnnounced { get; set; }
 
     // Desktop panel
     /// <summary>Floating panels (one for now); empty until the panel is first switched on.</summary>
@@ -232,26 +234,86 @@ public sealed class AppSettings
 
     public static AppSettings Load() => LoadFrom(FilePath);
 
+    /// <summary>What went wrong reading the settings, to tell the user once; null when nothing did.</summary>
+    internal string? LoadProblem;
+    /// <summary>The file on disk couldn't be read or copied, so it may be fine: the first save must keep it.</summary>
+    bool _keepOldFile;
+
     internal static AppSettings LoadFrom(string path)
     {
-        AppSettings settings;
+        string? json = null;
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                json = File.Exists(path) ? File.ReadAllText(path) : null;
+                break;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Held by a backup or a virus scanner, usually for a moment.
+                if (attempt < 10)
+                {
+                    Thread.Sleep(200);
+                    continue;
+                }
+                Program.Log($"The settings file couldn't be opened ({ex.Message}); starting with the defaults.");
+                var fallback = CreateDefault();
+                fallback._keepOldFile = true;
+                fallback.LoadProblem = "Your settings file couldn't be opened, so PC Vitals started with the defaults. Restarting it may bring your settings back; if you change something first, the old file is kept as settings.json.bad.";
+                fallback.Repair();
+                return fallback;
+            }
+        }
+        if (json == null)
+        {
+            var first = CreateDefault();
+            first.Repair();
+            return first;
+        }
         try
         {
-            settings = File.Exists(path)
-                ? JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path), Json) ?? new AppSettings { Version = CurrentVersion }
-                : new AppSettings { Version = CurrentVersion, FirstRun = true };
+            var settings = Parse(json, out bool migrated);
+            if (migrated) settings.SaveTo(path);
+            return settings;
         }
-        catch
+        catch (Exception ex)
         {
-            // Corrupt settings: fall back to defaults rather than refusing to start.
-            settings = new AppSettings { Version = CurrentVersion };
+            // Damaged settings: fall back to defaults rather than refusing to start, and keep the file for a look.
+            Program.Log($"The settings file is damaged; starting with the defaults (the old file is kept as settings.json.bad): {ex.Message}");
+            var fallback = CreateDefault();
+            fallback.LoadProblem = "Your settings file was damaged, so PC Vitals started with the defaults. The old file is kept as settings.json.bad. If you have a backup, restore it in Settings → General.";
+            fallback._keepOldFile = !KeepCopy(path);
+            fallback.Repair();
+            return fallback;
         }
+    }
 
+    static bool KeepCopy(string path)
+    {
+        try
+        {
+            File.Copy(path, path + ".bad", overwrite: true);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Settings from the text of a settings file (this version's or an older one's), with anything missing or out of range
+    /// put right. Throws <see cref="JsonException"/> when it is damaged.
+    /// </summary>
+    internal static AppSettings Parse(string json, out bool migrated)
+    {
+        var settings = JsonSerializer.Deserialize<AppSettings>(json, Json) ?? CreateDefault();
+        migrated = settings.Version < CurrentVersion;
         if (settings.Version < 2)
         {
             // Settings from early builds only had tray number icons; start them on the taskbar layout.
             settings = new AppSettings { Version = CurrentVersion, IntervalMs = settings.IntervalMs, Collapsed = settings.Collapsed };
-            settings.SaveTo(path);
         }
         else if (settings.Version < CurrentVersion)
         {
@@ -264,18 +326,37 @@ public sealed class AppSettings
             settings.AlertCpuEnabled = settings.AlertGpuEnabled = settings.AlertRamEnabled = null;
             settings.AlertCpuTemp = settings.AlertGpuTemp = settings.AlertRamPercent = null;
             settings.Version = CurrentVersion;
-            settings.SaveTo(path);
         }
+        settings.Repair();
+        return settings;
+    }
+
+    /// <summary>Takes over every setting of another (a reset, or a restored backup): everything holds on to this instance.</summary>
+    internal void CopyFrom(AppSettings other)
+    {
+        foreach (var prop in typeof(AppSettings).GetProperties().Where(x => x.CanWrite)) prop.SetValue(this, prop.GetValue(other));
+    }
+
+    void Repair()
+    {
+        var settings = this;
+        // A null list in the file (hand-edited, or damaged) must not stop the start.
+        settings.WidgetItems ??= DefaultWidgetItems();
+        settings.WidgetItems.RemoveAll(i => i == null!);
+        settings.TrayMetrics ??= new();
+        settings.Collapsed ??= new();
+        settings.GpuPowerPerPercent ??= new();
+        settings.PingHost ??= "";
+        settings.Hotkey ??= "Off";
+        settings.DashboardPage ??= "overview";
         settings.Sensors ??= new();
         settings.AlertRules ??= new();
         settings.Panels ??= new();
         settings.Panels.RemoveAll(p => p == null!);
-        foreach (var panel in settings.Panels)
-        {
-            panel.Style ??= new PanelStyle();
-            panel.Tiles ??= new();
-            panel.Tiles.RemoveAll(t => t == null!);
-        }
+        foreach (var panel in settings.Panels) PanelGrid.Repair(panel);
+        settings.IntervalMs = Math.Clamp(settings.IntervalMs, 500, 60_000);
+        settings.HistoryRetentionDays = Math.Clamp(settings.HistoryRetentionDays, 1, 3650);
+        settings.WidgetScale = Math.Clamp(settings.WidgetScale, 25, 400);
         settings.AlertRules.RemoveAll(r => r == null! || (r.Sensor == null && (r.Series == null || !AlertRule.SeriesTargets.ContainsKey(r.Series))));
 
         // Keep the item list complete if new kinds were added in an update.
@@ -286,7 +367,6 @@ public sealed class AppSettings
             .Where(i => i.Kind != WidgetKind.Sensor || i.Sensor != null)
             .GroupBy(i => i.Kind == WidgetKind.Sensor ? "sensor:" + i.Sensor!.Id : i.Kind.ToString())
             .Select(g => g.First()).ToList();
-        return settings;
     }
 
     public void Save() => SaveTo(FilePath);
@@ -296,76 +376,18 @@ public sealed class AppSettings
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, JsonSerializer.Serialize(this, Json));
+            if (_keepOldFile)
+            {
+                if (File.Exists(path)) File.Copy(path, path + ".bad", overwrite: true); // if this fails too, nothing is saved
+                _keepOldFile = false;
+            }
+            // Written next to it and swapped in, so losing power half-way can't leave a cut-off file.
+            File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(this, Json));
+            File.Move(path + ".tmp", path, overwrite: true);
         }
         catch (Exception ex)
         {
             Program.Log("Couldn't save settings: " + ex);
-        }
-    }
-}
-
-/// <summary>
-/// "Start with Windows" via a logon scheduled task. A Run-key entry can't start an elevated
-/// process without a UAC prompt every logon; a task with highest privileges can.
-/// </summary>
-static class Autostart
-{
-    const string TaskName = "PC Vitals";
-
-    public static bool IsEnabled() => Schtasks($"/Query /TN \"{TaskName}\"") == 0;
-
-    public static bool Enable()
-    {
-        var exe = SecurityElement.Escape(Environment.ProcessPath!);
-        var user = SecurityElement.Escape(WindowsIdentity.GetCurrent().Name);
-        var xml = $"""
-            <?xml version="1.0" encoding="UTF-16"?>
-            <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-              <RegistrationInfo><Description>Shows PC vitals on the taskbar.</Description></RegistrationInfo>
-              <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId><Delay>PT5S</Delay></LogonTrigger></Triggers>
-              <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
-              <Settings>
-                <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-                <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-                <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-                <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-                <Priority>7</Priority>
-              </Settings>
-              <Actions Context="Author"><Exec><Command>{exe}</Command></Exec></Actions>
-            </Task>
-            """;
-        var tmp = Path.Combine(Path.GetTempPath(), "pcvitals-task.xml");
-        File.WriteAllText(tmp, xml, Encoding.Unicode);
-        try
-        {
-            return Schtasks($"/Create /TN \"{TaskName}\" /XML \"{tmp}\" /F") == 0;
-        }
-        finally
-        {
-            File.Delete(tmp);
-        }
-    }
-
-    public static bool Disable() => Schtasks($"/Delete /TN \"{TaskName}\" /F") == 0;
-
-    static int Schtasks(string args)
-    {
-        try
-        {
-            using var p = Process.Start(new ProcessStartInfo("schtasks.exe", args)
-            {
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            })!;
-            p.WaitForExit(10000);
-            return p.ExitCode;
-        }
-        catch
-        {
-            return -1;
         }
     }
 }

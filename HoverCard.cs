@@ -119,7 +119,7 @@ sealed class HoverCard : Form
         Gfx.Sparkline(g, Rectangle.Inflate(graph, 0, -S(4)), v.History, v.HistoryMax, v.Accent, Math.Max(1.5f, S(1.6f)), stretch: starting);
         g.Restore(state);
         y += S(GraphH);
-        var caption = starting ? v.HistoryCaption.Replace("last 90 seconds", "since PC Vitals started") : v.HistoryCaption;
+        var caption = starting ? v.HistoryCaption.Replace("last " + Vitals.RecentSpan, "since PC Vitals started") : v.HistoryCaption;
         Gfx.Text(g, caption, f.Small, DashText.TextFaint, new Rectangle(x, y + S(4), w, S(18)));
         y += S(CaptionH);
 

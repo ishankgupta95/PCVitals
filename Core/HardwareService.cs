@@ -13,7 +13,7 @@ public sealed class HardwareService : IDisposable
 {
     public const int HistoryLength = 90;
     /// <summary>Samples kept for the dashboard's longest graph range (15 minutes at 1 s; ~3.6 KB per series).</summary>
-    public const int LongHistoryLength = 900;
+    public const int LongHistoryLength = 1800; // 15 minutes at the fastest refresh (0.5 s)
     /// <summary>One-minute averages kept for the 1 h / 24 h graphs and CSV export (~5.6 KB per series).</summary>
     public const int MinuteHistoryLength = 1440;
 
@@ -273,6 +273,9 @@ public sealed class HardwareService : IDisposable
         Program.Log(message);
     }
 
+    /// <summary>The series kept only for panel graphs that have had a reading.</summary>
+    readonly HashSet<string> _recentOnly = new();
+
     public Snapshot UpdateOnce()
     {
         if (!_opened)
@@ -317,7 +320,7 @@ public sealed class HardwareService : IDisposable
             LoadNvml("GPU reports no power percentage");
 
         var latency = Latency;
-        var summary = Summarize(all, PreferredGpuId, _drives, _windowsIntegrated, _sleepingGpus, _wifi.FirstOrDefault(), latency?.Stats, latency?.Target, _gpuDetails, _links);
+        var summary = Summarize(all, PreferredGpuId, _drives, _windowsIntegrated, _sleepingGpus, _wifi.FirstOrDefault(), latency?.Stats, latency?.Target, _gpuDetails, _links, VirtualAdapters(all));
         _primaryGpuId = summary.Gpu?.Id;
 
         var display = all
@@ -329,6 +332,12 @@ public sealed class HardwareService : IDisposable
         // Close out the previous minute before this sample starts accumulating into the new one.
         _history.RollMinute(DateTime.Now);
         void Push(string alias, float? value) => _history.Push(alias, value, summary.Sources.GetValueOrDefault(alias));
+        // Only for desktop panels' graphs: not worth a place in the saved history. Readings this PC doesn't have get no series.
+        void PushRecent(string alias, float? value)
+        {
+            if (value != null || _recentOnly.Contains(alias)) _history.Push(alias, value, recentOnly: true);
+            if (value != null) _recentOnly.Add(alias);
+        }
         Push("cpu", summary.CpuLoad);
         Push("cputemp", summary.CpuTemp);
         Push("ram", summary.RamLoad);
@@ -354,7 +363,15 @@ public sealed class HardwareService : IDisposable
             Push("gpu:" + g.Id, g.Load);
             Push("gputemp:" + g.Id, g.Temp);
             Push("gpupower:" + g.Id, g.Power);
+            PushRecent("gpuhotspot:" + g.Id, g.HotSpot);
+            PushRecent("gpuclock:" + g.Id, g.CoreClock);
+            PushRecent("gpuvram:" + g.Id, g.VramUsedMb / g.VramTotalMb * 100);
+            PushRecent("gpufan:" + g.Id, g.FanRpm);
         }
+        PushRecent("cpuclock", summary.CpuClock);
+        PushRecent("cpufan", summary.CpuFanRpm);
+        PushRecent("ramused", summary.RamUsedGb);
+        PushRecent("vrm", summary.VrmTemp);
         if (summary.Ping is { } ping)
         {
             Push("ping", ping.AvgMs);
@@ -697,6 +714,22 @@ public sealed class HardwareService : IDisposable
         }
     }
 
+    readonly Dictionary<string, bool> _adapterIsVirtual = new();
+
+    /// <summary>Ids of network adapters that aren't hardware (VPN, virtual switch), asked once per adapter (poll thread only).</summary>
+    HashSet<string> VirtualAdapters(List<HardwareReading> all)
+    {
+        var result = new HashSet<string>();
+        foreach (var n in all)
+        {
+            if (n.Type != HardwareType.Network) continue;
+            if (!_adapterIsVirtual.TryGetValue(n.Id, out bool isVirtual))
+                _adapterIsVirtual[n.Id] = isVirtual = NetworkLinks.InterfaceOf(n.Id) is { } guid && NetworkLinks.Row(guid) is { Hardware: false };
+            if (isVirtual) result.Add(n.Id);
+        }
+        return result;
+    }
+
     /// <summary>
     /// The per-engine Direct3D counters (D3D 3D / Copy / Video…, ~20 per GPU) cost several ms per GPU
     /// per poll and are only shown with "advanced sensors" in the dashboard; the headline GPU load
@@ -705,7 +738,8 @@ public sealed class HardwareService : IDisposable
     static class D3DGate
     {
         static readonly Dictionary<Type, FieldInfo?> Fields = new();
-        static readonly HashSet<Type> Broken = new();
+        /// <summary>Polls in a row that failed with the shortcut and worked without it.</summary>
+        static readonly Dictionary<Type, int> Failures = new();
 
         public static void Update(IHardware hw, bool connectorPins = true, bool power = true)
         {
@@ -716,7 +750,7 @@ public sealed class HardwareService : IDisposable
                 if (field == null && hw.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd)
                     LogOnce("d3d:" + type.Name, $"D3D counter shortcut unavailable for {type.Name}; background GPU polls will be slower.");
             }
-            if (field == null || Broken.Contains(type) || field.GetValue(hw) is not string id)
+            if (field == null || Failures.GetValueOrDefault(type) >= 5 || field.GetValue(hw) is not string id)
             {
                 Inner(hw, connectorPins, power);
                 return;
@@ -725,13 +759,15 @@ public sealed class HardwareService : IDisposable
             try
             {
                 Inner(hw, connectorPins, power);
+                Failures.Remove(type);
             }
             catch (Exception ex)
             {
-                Broken.Add(type); // library changed shape; stop gating this type
-                LogOnce("d3d-broken:" + type.Name, $"D3D counter shortcut disabled for {type.Name}: {ex.Message}");
                 field.SetValue(hw, id);
-                Inner(hw, connectorPins, power);
+                Inner(hw, connectorPins, power); // throws too when it was the driver, which says nothing about the shortcut
+                // It keeps happening: the library changed shape, so stop gating this type.
+                if ((Failures[type] = Failures.GetValueOrDefault(type) + 1) >= 5)
+                    LogOnce("d3d-broken:" + type.Name, $"D3D counter shortcut disabled for {type.Name}: {ex.Message}");
                 return;
             }
             finally
@@ -1050,8 +1086,13 @@ public sealed class HardwareService : IDisposable
         float? rate = b.Value(SensorType.Power, "Charge Rate") is { } c && c > 0 ? c
                     : b.Value(SensorType.Power, "Discharge Rate") is { } d && d > 0 ? -d
                     : b.Value(SensorType.Power, "Charge/Discharge Rate");
-        bool? plugged = null;
-        try { plugged = System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online; }
+        bool? plugged = null, charging = null;
+        try
+        {
+            var power = System.Windows.Forms.SystemInformation.PowerStatus;
+            plugged = power.PowerLineStatus == PowerLineStatus.Online;
+            charging = power.BatteryChargeStatus.HasFlag(BatteryChargeStatus.Charging);
+        }
         catch { }
         return new BatterySummary
         {
@@ -1065,6 +1106,7 @@ public sealed class HardwareService : IDisposable
             FullWh = b.Value(SensorType.Energy, "Full Charged Capacity", "Fully-Charged Capacity", "Fully Charged Capacity") / 1000,
             Voltage = b.Value(SensorType.Voltage, "Voltage"),
             PluggedIn = plugged,
+            Charging = charging,
         };
     }
 
@@ -1137,7 +1179,7 @@ public sealed class HardwareService : IDisposable
 
     internal static Summary Summarize(IReadOnlyList<HardwareReading> all, string? preferredGpu, IReadOnlyDictionary<string, DriveDetails> drives,
                              IReadOnlyDictionary<string, bool?> windowsIntegrated, IReadOnlySet<string> sleepingGpus, WifiStatus? wifi = null, PingStats? ping = null, string? pingTarget = null,
-                             IReadOnlyDictionary<string, GpuDetails?>? gpuDetails = null, IReadOnlyList<NetworkLink>? links = null)
+                             IReadOnlyDictionary<string, GpuDetails?>? gpuDetails = null, IReadOnlyList<NetworkLink>? links = null, IReadOnlySet<string>? virtualAdapters = null)
     {
         var cpu = all.FirstOrDefault(h => h.Type == HardwareType.Cpu);
         var memories = all.Where(h => h.Type == HardwareType.Memory).ToList();
@@ -1178,6 +1220,8 @@ public sealed class HardwareService : IDisposable
 
         // Network
         var nets = all.Where(h => h.Type == HardwareType.Network && !IsIdleNetwork(h)).ToList();
+        // What goes through a VPN or a virtual switch also goes through the real adapter under it: count it once.
+        if (virtualAdapters != null && nets.Where(n => !virtualAdapters.Contains(n.Id)).ToList() is { Count: > 0 } real) nets = real;
         float? down = nets.Count == 0 ? null : nets.Sum(n => n.Value(SensorType.Throughput, "Download Speed") ?? 0);
         float? up = nets.Count == 0 ? null : nets.Sum(n => n.Value(SensorType.Throughput, "Upload Speed") ?? 0);
         var busiest = nets.OrderByDescending(n => (n.Value(SensorType.Data, "Data Downloaded") ?? 0) + (n.Value(SensorType.Data, "Data Uploaded") ?? 0))

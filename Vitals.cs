@@ -29,7 +29,7 @@ sealed class ItemView
 
     public float[]? History { get; init; }
     public float? HistoryMax { get; init; }
-    public string HistoryCaption { get; init; } = "Last 90 seconds";
+    public string HistoryCaption { get; init; } = "Last " + Vitals.RecentSpan;
     public string? TileSub { get; init; }
     /// <summary>Sensor items: the device the sensor belongs to (taskbar accent colour).</summary>
     public HardwareType? HardwareType { get; init; }
@@ -41,6 +41,19 @@ sealed class ItemView
 
 static class Vitals
 {
+    /// <summary>The refresh interval, for what the short graphs cover; set with the settings.</summary>
+    public static int IntervalMs { get; set; } = 1000;
+
+    /// <summary>What the graphs in tiles and hover cards cover: "90 seconds", or "3 minutes" when refreshing every 2 s.</summary>
+    public static string RecentSpan
+    {
+        get
+        {
+            double seconds = HardwareService.HistoryLength * IntervalMs / 1000.0;
+            return seconds < 120 ? $"{seconds:0} seconds" : $"{seconds / 60:0.#} minutes";
+        }
+    }
+
     public static string DisplayName(WidgetKind k) => k switch
     {
         WidgetKind.Cpu => "Processor",
@@ -99,7 +112,7 @@ static class Vitals
             LineTemplates = templates.Select(t => "max " + t).ToArray(),
             History = snap.History.TryGetValue(s.Id, out var h) ? h : null,
             HistoryMax = SensorFormat.IsPercent(s.Type) || temp ? 100 : null,
-            HistoryCaption = $"{name} · last 90 seconds",
+            HistoryCaption = $"{name} · last {RecentSpan}",
             TileSub = HardwareService.ShortName(hw.Name),
         };
         Color? Tint(float? x) => temp ? Theme.TempColor(x) : null;
@@ -145,7 +158,7 @@ static class Vitals
                     Kind = kind, Title = "CPU", Accent = Theme.Cpu, Label = label,
                     Device = s.CpuName, DeviceShort = s.CpuShortName,
                     Primary = Pct(s.CpuLoad), Line1 = Deg(s.CpuTemp), Line1Temp = s.CpuTemp, Line2 = Watts(s.CpuPower),
-                    History = H("cpu"), HistoryMax = 100, HistoryCaption = "Usage · last 90 seconds",
+                    History = H("cpu"), HistoryMax = 100, HistoryCaption = $"Usage · last {RecentSpan}",
                     TileSub = $"{Watts(s.CpuPower)}  ·  {Clock(s.CpuClock)}",
                 };
                 v.Rows.Add(new("Usage", Pct1(s.CpuLoad)));
@@ -174,7 +187,7 @@ static class Vitals
                     Device = ModulesText(snap) ?? "System memory", DeviceShort = $"{s.RamTotalGb:0} GB",
                     Primary = Pct(s.RamLoad), Line1 = $"{s.RamUsedGb:0.0} GB", Line2 = $"of {s.RamTotalGb:0} GB",
                     LineTemplates = new[] { "99.9 GB", "of 999 GB" },
-                    History = H("ram"), HistoryMax = 100, HistoryCaption = "Usage · last 90 seconds",
+                    History = H("ram"), HistoryMax = 100, HistoryCaption = $"Usage · last {RecentSpan}",
                     TileSub = $"{s.RamUsedGb:0.0} / {s.RamTotalGb:0.0} GB",
                 };
                 v.Rows.Add(new("In use", $"{s.RamUsedGb:0.0} GB"));
@@ -196,7 +209,7 @@ static class Vitals
                     Primary = showWifi ? $"{s.Wifi!.SignalPercent}%" : null, PrimaryTemplates = showWifi ? new[] { "100%" } : Array.Empty<string>(),
                     Line1 = "↑ " + Fmt.Rate(s.NetUp ?? 0), Line2 = "↓ " + Fmt.Rate(s.NetDown ?? 0),
                     LineTemplates = new[] { "↓ 999.9 KB/s" },
-                    History = H("net"), HistoryCaption = "Throughput · last 90 seconds",
+                    History = H("net"), HistoryCaption = $"Throughput · last {RecentSpan}",
                     TileSub = "↑ " + Fmt.Rate(s.NetUp ?? 0),
                 };
                 v.Rows.Add(new("Download", Fmt.Rate(s.NetDown ?? 0)));
@@ -231,7 +244,7 @@ static class Vitals
                     Primary = Watts(s.TotalPower), PrimaryTemplates = new[] { "999 W" },
                     Line1 = $"CPU {Fmt.Num(s.CpuPower)}", Line2 = $"GPU {Fmt.Num(s.Gpu?.Power)}",
                     LineTemplates = new[] { "GPU 999" },
-                    History = H("power"), HistoryCaption = "Power · last 90 seconds",
+                    History = H("power"), HistoryCaption = $"Power · last {RecentSpan}",
                     TileSub = $"CPU {Fmt.Num(s.CpuPower)}  ·  GPU {Fmt.Num(s.Gpu?.Power)}",
                 };
                 v.Rows.Add(new("CPU package", Watts1(s.CpuPower)));
@@ -253,7 +266,7 @@ static class Vitals
                     Line1 = s.VrmTemp is { } vrm ? $"VRM {Fmt.TempValue(vrm):0}°" : null,
                     Line2 = s.SystemTemp is { } sys ? $"SYS {Fmt.TempValue(sys):0}°" : null,
                     LineTemplates = new[] { "VRM 100°" },
-                    History = H("chipset"), HistoryMax = 100, HistoryCaption = "Chipset temperature · last 90 seconds",
+                    History = H("chipset"), HistoryMax = 100, HistoryCaption = $"Chipset temperature · last {RecentSpan}",
                     TileSub = $"VRM {Fmt.Temp(s.VrmTemp)}  ·  System {Fmt.Temp(s.SystemTemp)}",
                 };
                 if (s.ChipsetTemp is { } ch) v.Rows.Add(new("Chipset", Deg1(ch), Theme.TempColor(ch)));
@@ -280,7 +293,7 @@ static class Vitals
                     Primary = Deg(hottest), PrimaryTemp = hottest, PrimaryTemplates = new[] { "100°C" },
                     Line1 = "R " + Fmt.Rate(read), Line2 = "W " + Fmt.Rate(write),
                     LineTemplates = new[] { "W 999.9 MB/s" },
-                    History = H("disk"), HistoryMax = 100, HistoryCaption = "Hottest drive · last 90 seconds",
+                    History = H("disk"), HistoryMax = 100, HistoryCaption = $"Hottest drive · last {RecentSpan}",
                     TileSub = $"R {Fmt.Rate(read)}  ·  W {Fmt.Rate(write)}",
                 };
                 foreach (var d in s.Disks)
@@ -301,9 +314,10 @@ static class Vitals
     public static ItemView? ForBattery(Snapshot snap, string? label = null)
     {
         if (snap.Summary.Battery is not { } b) return null;
-        bool charging = b.RateW > 0.05f || (b.PluggedIn == true && b.Charge < 99.5f);
+        // Plugged in isn't charging: many laptops stop at a limit (80 %, say) to spare the battery.
+        bool charging = b.RateW is { } flow && Math.Abs(flow) > 0.05f ? flow > 0 : b.RateW == null && b.PluggedIn == true && b.Charging == true;
         bool full = b.PluggedIn == true && b.Charge >= 99.5f;
-        string state = full ? "Plugged in, full" : charging ? "Charging" : b.PluggedIn == true ? "Plugged in" : "On battery";
+        string state = full ? "Plugged in, full" : charging ? "Charging" : b.PluggedIn == true ? "Plugged in, not charging" : "On battery";
         string? time = b.RemainingSeconds is { } t && !full ? Fmt.Duration(t) : null;
         var v = new ItemView
         {
@@ -314,12 +328,12 @@ static class Vitals
             Line2 = time ?? (b.PluggedIn == true ? "plugged in" : null),
             LineTemplates = new[] { "+99.9 W", "10h 59m" },
             History = snap.History.TryGetValue("battery", out var h) ? h : null, HistoryMax = 100,
-            HistoryCaption = "Charge · last 90 seconds",
+            HistoryCaption = $"Charge · last {RecentSpan}",
             TileSub = $"{state}{(time != null ? $"  ·  {time} left" : "")}",
         };
         v.Rows.Add(new("Charge", Pct1(b.Charge)));
         v.Rows.Add(new("State", state));
-        if (b.RateW is { } rate) v.Rows.Add(new(rate >= 0 ? "Charging at" : "Discharging at", $"{Math.Abs(rate):0.0} W"));
+        if (b.RateW is { } rate && Math.Abs(rate) > 0.05f) v.Rows.Add(new(rate >= 0 ? "Charging at" : "Discharging at", $"{Math.Abs(rate):0.0} W"));
         if (time != null) v.Rows.Add(new(charging ? "Time to full" : "Time remaining", time));
         if (b.Wear is { } wear) v.Rows.Add(new("Wear", $"{wear:0}%", wear >= 30 ? Theme.Warn : null));
         if (b.FullWh is { } fullWh) v.Rows.Add(new("Full capacity", b.DesignedWh is { } designed ? $"{fullWh:0.0} of {designed:0.0} Wh" : $"{fullWh:0.0} Wh"));
@@ -381,7 +395,7 @@ static class Vitals
             Primary = g.Sleeping ? "Off" : Pct(g.Load), Line1 = g.Sleeping ? "asleep" : Deg(g.Temp), Line1Temp = g.Temp,
             Line2 = g.Sleeping ? "" : Watts(g.Power),
             History = snap.History.TryGetValue("gpu:" + g.Id, out var h) ? h : null, HistoryMax = 100,
-            HistoryCaption = "Usage · last 90 seconds",
+            HistoryCaption = $"Usage · last {RecentSpan}",
             TileSub = g.Sleeping ? "Sleeping to save power"
                 : g.VramTotalMb is { } total && !g.Integrated
                 ? $"{Watts(g.Power)}  ·  {(g.VramUsedMb ?? 0) / 1024:0.0}/{total / 1024:0} GB VRAM"

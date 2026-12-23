@@ -152,13 +152,15 @@ public static class HistoryFile
 /// <summary>
 /// <c>series.json</c>: maps the record's series index to what it is (sensor id or headline alias),
 /// with a display name and unit for exports. Entries are only ever added, so old files stay valid.
+/// A second copy (<c>series.json.bak</c>) stands in if the file is damaged, and numbers the day files use
+/// but no copy explains are never given out again: old readings go missing rather than show as something else.
 /// </summary>
 public sealed class SeriesRegistry
 {
     public sealed record Entry(string Key, string Name, string Unit);
 
     readonly string _path;
-    readonly List<Entry> _entries = new();
+    readonly List<Entry?> _entries = new();
     readonly Dictionary<string, ushort> _index = new(StringComparer.Ordinal);
     bool _dirty;
 
@@ -167,23 +169,64 @@ public sealed class SeriesRegistry
     public static SeriesRegistry Load(string path)
     {
         var registry = new SeriesRegistry(path);
-        try
+        if (Read(path) is { } entries)
         {
-            if (File.Exists(path) && JsonSerializer.Deserialize<List<Entry>>(File.ReadAllText(path)) is { } entries)
-                foreach (var e in entries) registry.Add(e);
+            foreach (var e in entries) registry.Add(e);
+            registry.Complete = true;
+            return registry;
         }
-        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        if (File.Exists(path))
         {
-            // Without the map the day files can't be read; keep the damaged copy for inspection.
-            try { File.Move(path, path + ".bad", overwrite: true); }
-            catch { }
+            HardwareService.LogOnce("series-map", "The saved history's list of readings (series.json) is damaged; using its copy.");
+            try { File.Copy(path, path + ".bad", overwrite: true); } // for inspection
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
+        foreach (var e in Read(path + ".bak") ?? new()) registry.Add(e);
+        registry._dirty = registry._entries.Count > 0;
         return registry;
     }
 
-    void Add(Entry e)
+    static List<Entry?>? Read(string path)
     {
-        _index[e.Key] = (ushort)_entries.Count;
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return File.Exists(path) ? JsonSerializer.Deserialize<List<Entry?>>(File.ReadAllText(path)) : null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 5)
+            {
+                Thread.Sleep(100); // held for a moment by a backup or a virus scanner
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+    }
+
+    /// <summary>The map was read whole; otherwise the day files may use numbers it doesn't have (see <see cref="Reserve"/>).</summary>
+    public bool Complete { get; private set; }
+
+    /// <summary>Marks every number below <paramref name="count"/> as used, by a reading that isn't known any more.</summary>
+    public void Reserve(int count)
+    {
+        lock (_entries)
+        {
+            while (_entries.Count < Math.Min(count, ushort.MaxValue))
+            {
+                Add(null);
+                _dirty = true;
+            }
+            Complete = true;
+        }
+    }
+
+    /// <summary>Adds an entry; null (or one without a key) only takes up its number.</summary>
+    void Add(Entry? e)
+    {
+        if (string.IsNullOrEmpty(e?.Key)) e = null;
+        else _index[e.Key] = (ushort)_entries.Count;
         _entries.Add(e);
     }
 
@@ -204,7 +247,7 @@ public sealed class SeriesRegistry
 
     public IReadOnlyList<Entry> All
     {
-        get { lock (_entries) return _entries.ToList(); }
+        get { lock (_entries) return _entries.OfType<Entry>().ToList(); }
     }
 
     /// <summary>The series' index, adding it (described by <paramref name="describe"/>) the first time; refreshes a changed name.</summary>
@@ -229,21 +272,26 @@ public sealed class SeriesRegistry
             _entries.Clear();
             _index.Clear();
             _dirty = false;
+            Complete = true;
         }
     }
 
     public void Save()
     {
-        List<Entry> copy;
+        List<Entry?> copy;
         lock (_entries)
         {
             if (!_dirty) return;
             copy = _entries.ToList();
-            _dirty = false;
         }
-        var tmp = _path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(copy, new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(tmp, _path, overwrite: true);
+        var json = JsonSerializer.Serialize(copy, new JsonSerializerOptions { WriteIndented = true });
+        foreach (var path in new[] { _path, _path + ".bak" })
+        {
+            File.WriteAllText(path + ".tmp", json);
+            File.Move(path + ".tmp", path, overwrite: true);
+        }
+        // Only now: if writing failed, the next minute tries again. (Entries are only added by the thread that saves.)
+        lock (_entries) _dirty = _entries.Count != copy.Count;
     }
 }
 
@@ -275,6 +323,16 @@ public sealed class HistoryArchive
         Dir = dir;
         Directory.CreateDirectory(dir);
         Series = SeriesRegistry.Load(Path.Combine(dir, "series.json"));
+        if (!Series.Complete) Series.Reserve(NumbersInUse());
+    }
+
+    /// <summary>One more than the highest series number in any day file. Reads them all, so only when the map was lost.</summary>
+    int NumbersInUse()
+    {
+        int used = 0;
+        foreach (var (_, path) in Days())
+            foreach (var r in HistoryFile.Read(path).Records) used = Math.Max(used, r.Series + 1);
+        return used;
     }
 
     public IEnumerable<(DateOnly Day, string Path)> Days() =>
@@ -304,21 +362,37 @@ public sealed class HistoryArchive
         foreach (var (day, path) in Days().ToList())
         {
             int age = today.DayNumber - day.DayNumber;
-            if (age >= retentionDays)
+            try
             {
-                File.Delete(path);
-                continue;
+                if (age >= retentionDays)
+                {
+                    File.Delete(path);
+                    continue;
+                }
+                if (age <= FullResolutionDays) continue;
+                var (resolution, records) = HistoryFile.Read(path);
+                if (resolution >= CompactedResolution || records.Count == 0) continue;
+                HistoryFile.Write(path, CompactedResolution, HistoryFile.Downsample(records, CompactedResolution));
             }
-            if (age <= FullResolutionDays) continue;
-            var (resolution, records) = HistoryFile.Read(path);
-            if (resolution >= CompactedResolution) continue;
-            HistoryFile.Write(path, CompactedResolution, HistoryFile.Downsample(records, CompactedResolution));
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A file held open somewhere waits for tomorrow; the other days still get their turn.
+                HardwareService.LogOnce("history-day:" + path, $"Couldn't tidy {Path.GetFileName(path)}: {ex.Message}");
+            }
         }
     }
 
+    /// <summary>Deletes every day, then the map. If a day can't be deleted the rest still go, the map stays, and the error is thrown.</summary>
     public void DeleteAll()
     {
-        foreach (var f in Directory.EnumerateFiles(Dir)) File.Delete(f);
+        Exception? failed = null;
+        foreach (var f in Directory.EnumerateFiles(Dir).OrderBy(f => !HistoryFile.TryParseDay(f, out _)).ToList())
+        {
+            if (failed != null && !HistoryFile.TryParseDay(f, out _)) break;
+            try { File.Delete(f); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { failed ??= ex; }
+        }
+        if (failed != null) throw failed;
         Series.Clear();
     }
 

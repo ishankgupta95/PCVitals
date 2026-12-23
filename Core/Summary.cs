@@ -53,6 +53,8 @@ public sealed class BatterySummary
     public float? FullWh { get; init; }
     public float? Voltage { get; init; }
     public bool? PluggedIn { get; init; }
+    /// <summary>What Windows says; for batteries that don't report <see cref="RateW"/>.</summary>
+    public bool? Charging { get; init; }
 }
 
 /// <summary>The headline numbers shown in the taskbar, tray, tiles and hover cards.</summary>

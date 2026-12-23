@@ -58,7 +58,7 @@ body:
   - type: textarea
     id: report
     attributes:
-      label: Sensor report and error log
+      label: Diagnostics
       description: |
-        Settings → About → **Save sensor report…**, then drag the file here.
-        If something crashed or misbehaved, also attach `%APPDATA%\PCVitals\error.log`.
+        Settings → About → **Copy diagnostics**, then paste here. It has the version, every reading and the end of the log, without your user, PC or Wi-Fi name.
+        If PC Vitals doesn't open far enough for that, attach `%APPDATA%\PCVitals\error.log` instead.
