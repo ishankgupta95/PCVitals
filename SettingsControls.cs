@@ -9,6 +9,29 @@ static class Ui
 {
     public static float Scale(Control c) => c.DeviceDpi / 96f;
     public static int S(Control c, float v) => (int)Math.Round(v * Scale(c));
+
+    /// <summary>The chosen text size, for controls in the settings window; dialogs, with their fixed layouts, keep the normal one.</summary>
+    static int Percent(Control c) => c.FindForm() is SettingsForm ? DashText.ScalePercent : 100;
+
+    public static UiFonts Fonts(Control c) => c.FindForm() is SettingsForm ? DashText.Fonts(c.DeviceDpi) : Icons(c);
+    /// <summary>Icons keep their size whatever the text size.</summary>
+    public static UiFonts Icons(Control c) => UiFonts.For(c.DeviceDpi);
+    /// <summary>See <see cref="DashText.Fit"/>.</summary>
+    public static int Fit(Control c, float box, float text) => DashText.Fit(box, text, c.DeviceDpi, Percent(c));
+    public static int Grow(Control c, float box, float text) => Fit(c, box, text) - S(c, box);
+
+    // The heights of one line of text at 100%.
+    public const int BodyLine = 18, SmallLine = 16;
+
+    /// <summary>The size of a one-line field <paramref name="width"/> x 32 with <paramref name="around"/> pixels that aren't text.</summary>
+    public static Size Field(Control c, int width, int around) =>
+        new(S(c, around) + Fit(c, width - around, (width - around) * 0.7f), Fit(c, 32, 22));
+}
+
+/// <summary>A control whose size depends on the text size: called once it is in its window, and when the text size changes.</summary>
+interface ITextSized
+{
+    void FitText();
 }
 
 /// <summary>Windows 11 style on/off switch.</summary>
@@ -106,7 +129,7 @@ sealed class ToggleSwitch : Control
 }
 
 /// <summary>A settings row: optional icon, title, wrapped description, and a control on the right.</summary>
-sealed class Card : Control
+sealed class Card : Control, ITextSized
 {
     readonly string _title;
     readonly string? _description;
@@ -154,22 +177,41 @@ sealed class Card : Control
 
     int TextLeft => Ui.S(this, _glyph != null ? 56 : 18);
 
-    int AccessoryWidth => _accessory?.Width ?? 0;
+    // No room for the control beside the text (a narrow window, or large text): it goes below instead.
+    bool _below;
+
+    int AccessoryWidth => _accessory == null || _below ? 0 : _accessory.Width;
+
+    int DescriptionHeight(int width) => _description == null ? 0
+        : TextRenderer.MeasureText(_description, Ui.Fonts(this).Small, new Size(width, int.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height;
+    int TitleH => Ui.Fit(this, 20, Ui.BodyLine);
+
+    public void FitText()
+    {
+        PerformLayout();
+        Invalidate();
+    }
 
     protected override void OnLayout(LayoutEventArgs e)
     {
-        base.OnLayout(e);
         int pad = Ui.S(this, 18);
-        var f = UiFonts.For(DeviceDpi);
+        if (_accessory != null)
+        {
+            var row = _accessory as AccessoryRow;
+            _below = Width - TextLeft - pad * 2 - (row?.OneLineWidth ?? _accessory.Width) < Ui.Fit(this, 75, 75);
+            row?.Wrap(_below ? Width - pad * 2 : 0);
+        }
+        base.OnLayout(e);
         int textW = Math.Max(50, Width - TextLeft - pad - AccessoryWidth - (AccessoryWidth > 0 ? pad : 0));
-        int h = Ui.S(this, 20);
-        if (_description != null)
-            h += Ui.S(this, 3) + TextRenderer.MeasureText(_description, f.Small, new Size(textW, int.MaxValue),
-                                                          TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height;
-        int want = Math.Max(Ui.S(this, 64), Math.Max(h, (_accessory?.Height ?? 0)) + pad * 2 - Ui.S(this, 6));
+        int h = TitleH;
+        if (_description != null) h += Ui.S(this, 3) + DescriptionHeight(textW);
+        int want = _below ? h + Ui.S(this, 10) + _accessory!.Height + pad * 2 - Ui.S(this, 6)
+                 : Math.Max(Ui.S(this, 64), Math.Max(h, (_accessory?.Height ?? 0)) + pad * 2 - Ui.S(this, 6));
         if (Height != want) Height = want;
         if (_accessory != null)
-            _accessory.Location = new Point(Width - pad - _accessory.Width, (Height - _accessory.Height) / 2);
+            _accessory.Location = _below
+                ? new Point(Math.Max(pad, Math.Min(TextLeft, Width - pad - _accessory.Width)), Height - pad + Ui.S(this, 3) - _accessory.Height)
+                : new Point(Width - pad - _accessory.Width, (Height - _accessory.Height) / 2);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -188,19 +230,18 @@ sealed class Card : Control
             return;
         }
         Gfx.FillRounded(g, new Rectangle(0, 0, Width - 1, Height - 1), Ui.S(this, 8), Theme.Surface);
-        var f = UiFonts.For(DeviceDpi);
+        var f = Ui.Fonts(this);
         int pad = Ui.S(this, 18);
         if (_glyph != null)
-            Gfx.Text(g, _glyph, f.IconLarge, Theme.TextDim, new Rectangle(Ui.S(this, 16), 0, Ui.S(this, 28), Height),
+            Gfx.Text(g, _glyph, Ui.Icons(this).IconLarge, Theme.TextDim, new Rectangle(Ui.S(this, 16), 0, Ui.S(this, 28), Height),
                      TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
         int textW = Math.Max(50, Width - TextLeft - pad - AccessoryWidth - (AccessoryWidth > 0 ? pad : 0));
-        int descH = _description == null ? 0 : TextRenderer.MeasureText(g, _description, f.Small, new Size(textW, int.MaxValue),
-                                                                          TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height;
-        int blockH = Ui.S(this, 20) + (descH > 0 ? Ui.S(this, 3) + descH : 0);
-        int y = (Height - blockH) / 2;
-        Gfx.Text(g, _title, f.Body, Enabled ? Theme.Text : Theme.TextFaint, new Rectangle(TextLeft, y, textW, Ui.S(this, 20)), TextFormatFlags.EndEllipsis);
+        int descH = DescriptionHeight(textW);
+        int blockH = TitleH + (descH > 0 ? Ui.S(this, 3) + descH : 0);
+        int y = _below ? pad - Ui.S(this, 3) : (Height - blockH) / 2;
+        Gfx.Text(g, _title, f.Body, Enabled ? Theme.Text : Theme.TextFaint, new Rectangle(TextLeft, y, textW, TitleH), TextFormatFlags.EndEllipsis);
         if (_description != null)
-            TextRenderer.DrawText(g, _description, f.Small, new Rectangle(TextLeft, y + Ui.S(this, 23), textW, descH + 2), Theme.TextDim,
+            TextRenderer.DrawText(g, _description, f.Small, new Rectangle(TextLeft, y + TitleH + Ui.S(this, 3), textW, descH + 2), Theme.TextDim,
                                   TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
         if (_flash)
         {
@@ -245,8 +286,11 @@ sealed class Card : Control
 /// Dropdown drawn like a Windows 11 combo box; the list opens as a themed menu. (A stock ComboBox
 /// keeps a system-coloured border and arrow that can't be themed.)
 /// </summary>
-sealed class Dropdown : Control
+sealed class Dropdown : Control, ITextSized
 {
+    readonly int _width;
+    public void FitText() => Size = Ui.Field(this, _width, 40);
+
     string[] _items;
     int _selected;
     bool _hover;
@@ -300,7 +344,7 @@ sealed class Dropdown : Control
         _selected = Math.Clamp(selected, 0, Math.Max(0, items.Length - 1));
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.Selectable, true);
         SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
-        Size = new Size(width, 32);
+        Size = new Size(_width = width, 32);
         Cursor = Cursors.Hand;
         TabStop = true;
     }
@@ -315,11 +359,11 @@ sealed class Dropdown : Control
         using (var path = Gfx.RoundedPath(r, Ui.S(this, 6)))
         using (var pen = new Pen(Focused ? Theme.Cpu : Theme.Border))
             g.DrawPath(pen, path);
-        var f = UiFonts.For(DeviceDpi);
+        var f = Ui.Fonts(this);
         int chevronW = Ui.S(this, 28);
         Gfx.Text(g, _items.Length > 0 ? _items[_selected] : "", f.Body, Enabled ? Theme.Text : Theme.TextFaint,
                  new Rectangle(Ui.S(this, 12), 0, Width - Ui.S(this, 12) - chevronW, Height), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-        Gfx.Text(g, "", f.Icon, Theme.TextDim, new Rectangle(Width - chevronW - Ui.S(this, 4), 0, chevronW, Height),
+        Gfx.Text(g, "", Ui.Icons(this).Icon, Theme.TextDim, new Rectangle(Width - chevronW - Ui.S(this, 4), 0, chevronW, Height),
                  TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
     }
 
@@ -336,6 +380,7 @@ sealed class Dropdown : Control
             item.Click += (_, _) => SelectedIndex = index;
             menu.Items.Add(item);
         }
+        if (FindForm() is SettingsForm) menu.Font = DashText.Points(9f);
         menu.MinimumSize = new Size(Width, 0);
         menu.Closed += (_, _) =>
         {
@@ -362,8 +407,15 @@ sealed class Dropdown : Control
 }
 
 /// <summary>Rounded push button; <see cref="Accent"/> makes it the primary action.</summary>
-sealed class PillButton : Control
+sealed class PillButton : Control, ITextSized
 {
+    readonly int _width;
+
+    public void FitText() =>
+        Size = new Size(Glyph != null ? Ui.S(this, _width)
+                        : Math.Max(Ui.S(this, _width), TextRenderer.MeasureText(Text, Ui.Fonts(this).Body, Size.Empty, Gfx.BaseFlags).Width + Ui.S(this, 24)),
+                        Ui.Fit(this, 32, 22));
+
     bool _hover, _down;
     public bool Accent { get; set; }
     public string? Glyph { get; set; }
@@ -376,7 +428,8 @@ sealed class PillButton : Control
         Cursor = Cursors.Hand;
         TabStop = true;
         var f = UiFonts.For(96);
-        Size = new Size(width > 0 ? width : TextRenderer.MeasureText(text, f.Body).Width + 32, 32);
+        _width = width > 0 ? width : TextRenderer.MeasureText(text, f.Body).Width + 32;
+        Size = new Size(_width, 32);
         AccessibleRole = AccessibleRole.PushButton;
         if (!string.IsNullOrEmpty(text)) AccessibleName = text;
         Click += (_, _) => onClick();
@@ -397,9 +450,9 @@ sealed class PillButton : Control
             using var pen = new Pen(Theme.Border);
             g.DrawPath(pen, path);
         }
-        var f = UiFonts.For(DeviceDpi);
+        var f = Ui.Fonts(this);
         var fg = Accent ? (Theme.IsLight ? Color.White : Theme.Bg) : Enabled ? Theme.Text : Theme.TextFaint;
-        Gfx.Text(g, Glyph ?? Text, Glyph != null ? f.Icon : f.Body, fg, r, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        Gfx.Text(g, Glyph ?? Text, Glyph != null ? Ui.Icons(this).Icon : f.Body, fg, r, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
 
     protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
@@ -415,15 +468,22 @@ sealed class PillButton : Control
 }
 
 /// <summary>Borderless text box on a rounded field with an accent underline while focused.</summary>
-sealed class InputBox : Control
+sealed class InputBox : Control, ITextSized
 {
+    readonly int _width;
+    public void FitText()
+    {
+        Size = Ui.Field(this, _width, 20);
+        PerformLayout();
+    }
+
     readonly TextBox _box;
 
     public InputBox(string text, string placeholder, int width, int maxLength)
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
         SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
-        Size = new Size(width, 32);
+        Size = new Size(_width = width, 32);
         _box = new TextBox
         {
             Text = text,
@@ -507,20 +567,45 @@ sealed class AccessoryRow : FlowLayoutPanel
         foreach (var c in controls)
         {
             c.Margin = new Padding(8, 0, 0, 0);
+            c.Anchor = AnchorStyles.None; // centred on the line
             Controls.Add(c);
         }
+    }
+
+    /// <summary>The width with everything side by side.</summary>
+    public int OneLineWidth => Controls.Cast<Control>().Sum(c => c.Width + c.Margin.Horizontal);
+
+    /// <summary>Continues on further lines past <paramref name="width"/>; 0 keeps everything on one.</summary>
+    public void Wrap(int width)
+    {
+        if (WrapContents == width > 0 && MaximumSize.Width == width) return;
+        SuspendLayout();
+        int gap = width > 0 ? Ui.S(this, 3) : 0;
+        foreach (Control c in Controls) c.Margin = new Padding(c.Margin.Left, gap, 0, gap);
+        WrapContents = width > 0;
+        MaximumSize = new Size(width, 0);
+        ResumeLayout(true);
     }
 }
 
 /// <summary>Sidebar navigation with icons.</summary>
-sealed class NavList : Control
+sealed class NavList : Control, ITextSized
 {
+    int ItemH => Ui.Fit(this, 36, 20);
+
+    public void FitText()
+    {
+        Width = Ui.S(this, 72) + Ui.Fit(this, 168, 105);
+        PerformLayout();
+        Invalidate();
+    }
+
     readonly List<(string Key, string Text, string Glyph)> _items = new();
     int _hover = -1;
     public string Selected { get; private set; } = "";
     public event Action<string>? SelectionChanged;
 
-    /// <summary>The settings search field, under the app name.</summary>
+    /// <summary>The settings search field, at the top.</summary>
     public InputBox Search { get; } = new("", "Search settings  (Ctrl+F)", 200, 80) { FieldName = "Search settings" };
 
     public NavList()
@@ -583,7 +668,7 @@ sealed class NavList : Control
             public override AccessibleObject? Parent => _parent;
             public override AccessibleStates State => AccessibleStates.Selectable |
                 (_list._items[_index].Key == _list.Selected ? AccessibleStates.Selected | AccessibleStates.Focused : AccessibleStates.None);
-            public override Rectangle Bounds => _list.RectangleToScreen(new Rectangle(0, _list.ItemTop(_index), _list.Width, Ui.S(_list, 36)));
+            public override Rectangle Bounds => _list.RectangleToScreen(new Rectangle(0, _list.ItemTop(_index), _list.Width, _list.ItemH));
             public override void DoDefaultAction() => _list.Select(_list._items[_index].Key);
         }
     }
@@ -610,39 +695,22 @@ sealed class NavList : Control
     protected override void OnLayout(LayoutEventArgs e)
     {
         base.OnLayout(e);
-        Search.Bounds = new Rectangle(Ui.S(this, 14), Ui.S(this, 78), Width - Ui.S(this, 28), Ui.S(this, 34));
+        Search.Bounds = new Rectangle(Ui.S(this, 14), Ui.S(this, 8), Width - Ui.S(this, 28), Ui.Fit(this, 34, 22));
     }
 
-    int ItemTop(int i) => Ui.S(this, 128) + i * Ui.S(this, 40);
+    int ItemTop(int i) => Ui.S(this, 56) + Ui.Grow(this, 34, 22) + i * (ItemH + Ui.S(this, 4));
 
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(Theme.Rail);
-        var f = UiFonts.For(DeviceDpi);
-
-        // App identity block.
-        var logo = new Rectangle(Ui.S(this, 20), Ui.S(this, 26), Ui.S(this, 36), Ui.S(this, 36));
-        using (var path = Gfx.RoundedPath(logo, Ui.S(this, 8)))
-        using (var bg = new LinearGradientBrush(logo, Color.FromArgb(70, 140, 255), Color.FromArgb(120, 80, 240), 45f))
-            g.FillPath(bg, path);
-        float s = logo.Width;
-        var pts = new[]
-        {
-            new PointF(logo.Left + s * 0.16f, logo.Top + s * 0.56f), new PointF(logo.Left + s * 0.36f, logo.Top + s * 0.56f),
-            new PointF(logo.Left + s * 0.45f, logo.Top + s * 0.30f), new PointF(logo.Left + s * 0.58f, logo.Top + s * 0.76f),
-            new PointF(logo.Left + s * 0.67f, logo.Top + s * 0.52f), new PointF(logo.Left + s * 0.84f, logo.Top + s * 0.52f),
-        };
-        using (var pen = new Pen(Color.White, Math.Max(1.5f, s / 12)) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
-            g.DrawLines(pen, pts);
-        Gfx.Text(g, "PC Vitals", f.Title, Theme.Text, new Rectangle(logo.Right + Ui.S(this, 12), logo.Top - Ui.S(this, 1), Width, Ui.S(this, 22)));
-        Gfx.Text(g, "Settings", f.Small, Theme.TextDim, new Rectangle(logo.Right + Ui.S(this, 12), logo.Top + Ui.S(this, 20), Width, Ui.S(this, 18)));
+        var f = Ui.Fonts(this);
 
         for (int i = 0; i < _items.Count; i++)
         {
             var (key, text, glyph) = _items[i];
-            var r = new Rectangle(Ui.S(this, 10), ItemTop(i), Width - Ui.S(this, 20), Ui.S(this, 36));
+            var r = new Rectangle(Ui.S(this, 10), ItemTop(i), Width - Ui.S(this, 20), ItemH);
             bool sel = key == Selected;
             if (sel || i == _hover) Gfx.FillRounded(g, r, Ui.S(this, 6), sel ? Theme.SurfaceHover : Theme.Surface);
             if (sel)
@@ -651,7 +719,7 @@ sealed class NavList : Control
                 using var barPath = Gfx.RoundedPath(new Rectangle(r.Left, r.Top + Ui.S(this, 9), Ui.S(this, 3), r.Height - Ui.S(this, 18)), Ui.S(this, 1));
                 g.FillPath(bar, barPath);
             }
-            Gfx.Text(g, glyph, f.Icon, sel ? Theme.Cpu : Theme.TextDim, new Rectangle(r.Left + Ui.S(this, 12), r.Top, Ui.S(this, 22), r.Height),
+            Gfx.Text(g, glyph, Ui.Icons(this).Icon, sel ? Theme.Cpu : Theme.TextDim, new Rectangle(r.Left + Ui.S(this, 12), r.Top, Ui.S(this, 22), r.Height),
                      TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
             Gfx.Text(g, text, sel ? f.BodyBold : f.Body, Theme.Text, new Rectangle(r.Left + Ui.S(this, 44), r.Top, r.Width - Ui.S(this, 48), r.Height),
                      TextFormatFlags.VerticalCenter);
@@ -667,7 +735,7 @@ sealed class NavList : Control
     int Hit(Point p)
     {
         for (int i = 0; i < _items.Count; i++)
-            if (p.Y >= ItemTop(i) && p.Y < ItemTop(i) + Ui.S(this, 36)) return i;
+            if (p.Y >= ItemTop(i) && p.Y < ItemTop(i) + ItemH) return i;
         return -1;
     }
 
@@ -696,8 +764,10 @@ sealed class NavList : Control
 }
 
 /// <summary>A selectable swatch showing what a theme looks like.</summary>
-sealed class ThemeSwatch : Control
+sealed class ThemeSwatch : Control, ITextSized
 {
+    public void FitText() => Size = new Size(Math.Max(Ui.S(this, 140), TextRenderer.MeasureText(_name, Ui.Fonts(this).BodyBold).Width), Ui.S(this, 118) + Ui.Grow(this, 22, Ui.BodyLine));
+
     readonly Palette? _palette;
     readonly string _name;
     bool _hover;
@@ -732,8 +802,8 @@ sealed class ThemeSwatch : Control
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(Parent?.BackColor ?? Theme.Bg);
-        var f = UiFonts.For(DeviceDpi);
-        var preview = new Rectangle(Ui.S(this, 2), Ui.S(this, 2), Width - Ui.S(this, 5), Height - Ui.S(this, 32));
+        var f = Ui.Fonts(this);
+        var preview = new Rectangle(Ui.S(this, 2), Ui.S(this, 2), Width - Ui.S(this, 5), Height - Ui.S(this, 32) - Ui.Grow(this, 22, Ui.BodyLine));
 
         void Mock(Rectangle r, Palette p)
         {
@@ -766,7 +836,7 @@ sealed class ThemeSwatch : Control
         using (var path = Gfx.RoundedPath(preview, Ui.S(this, 6)))
         using (var pen = new Pen(Selected ? Theme.Cpu : _hover || Focused ? Theme.TextDim : Theme.Border, Selected || Focused ? Ui.S(this, 2) : 1))
             g.DrawPath(pen, path);
-        Gfx.Text(g, _name, Selected ? f.BodyBold : f.Body, Theme.Text, new Rectangle(0, preview.Bottom + Ui.S(this, 6), Width, Ui.S(this, 22)),
+        Gfx.Text(g, _name, Selected ? f.BodyBold : f.Body, Theme.Text, new Rectangle(0, preview.Bottom + Ui.S(this, 6), Width, Ui.Fit(this, 22, Ui.BodyLine)),
                  TextFormatFlags.HorizontalCenter);
     }
 
@@ -794,9 +864,9 @@ sealed class LivePreview : Control
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(Parent?.BackColor ?? Theme.Bg);
-        var f = UiFonts.For(DeviceDpi);
+        var f = Ui.Fonts(this);
         var (image, note) = _render(this);
-        int noteH = note != null ? Ui.S(this, 40) : 0;
+        int noteH = note != null ? Ui.Fit(this, 40, 38) : 0;
         // Fit the box to what it shows (plus a note), instead of a fixed height with empty bands.
         if (image != null)
         {
@@ -827,7 +897,7 @@ sealed class LivePreview : Control
         if (note != null)
         {
             var nr = new Rectangle(0, area.Bottom + Ui.S(this, 6), Width, noteH - Ui.S(this, 6));
-            Gfx.Text(g, "", f.Icon, Theme.Warn, new Rectangle(nr.Left, nr.Top, Ui.S(this, 22), Ui.S(this, 20)));
+            Gfx.Text(g, "", Ui.Icons(this).Icon, Theme.Warn, new Rectangle(nr.Left, nr.Top, Ui.S(this, 22), Ui.S(this, 20)));
             TextRenderer.DrawText(g, note, f.Small, new Rectangle(nr.Left + Ui.S(this, 26), nr.Top + Ui.S(this, 2), nr.Width - Ui.S(this, 26), nr.Height),
                                   Theme.TextDim, TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
         }
@@ -835,8 +905,17 @@ sealed class LivePreview : Control
 }
 
 /// <summary>Radio-style card for choosing the primary GPU.</summary>
-sealed class ChoiceCard : Control
+sealed class ChoiceCard : Control, ITextSized
 {
+    int TitleH => Ui.Fit(this, 20, Ui.BodyLine);
+    int DetailH => Ui.Fit(this, 18, Ui.SmallLine);
+
+    public void FitText()
+    {
+        Height = Ui.S(this, 22) + TitleH + DetailH;
+        Invalidate();
+    }
+
     readonly Func<(string Title, string? Detail, string? Tag)> _content;
     bool _hover;
     public bool Selected { get; set; }
@@ -890,7 +969,7 @@ sealed class ChoiceCard : Control
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(Parent?.BackColor ?? Theme.Bg);
-        var f = UiFonts.For(DeviceDpi);
+        var f = Ui.Fonts(this);
         var r = new Rectangle(0, 0, Width - 1, Height - 1);
         Gfx.FillRounded(g, r, Ui.S(this, 8), _hover ? Theme.SurfaceHover : Theme.Surface);
         if (Selected || Focused)
@@ -913,19 +992,19 @@ sealed class ChoiceCard : Control
 
         var (title, detail, tag) = _content();
         int tx = cx + d + Ui.S(this, 16);
-        int ty = detail != null ? Height / 2 - Ui.S(this, 19) : (Height - Ui.S(this, 20)) / 2;
+        int ty = detail != null ? (Height - TitleH - DetailH) / 2 : (Height - TitleH) / 2;
         int titleW = Math.Min(TextRenderer.MeasureText(g, title, f.Body).Width, Width - tx - Ui.S(this, 140));
-        Gfx.Text(g, title, f.Body, Theme.Text, new Rectangle(tx, ty, titleW + 4, Ui.S(this, 20)), TextFormatFlags.EndEllipsis);
+        Gfx.Text(g, title, f.Body, Theme.Text, new Rectangle(tx, ty, titleW + 4, TitleH), TextFormatFlags.EndEllipsis);
         if (tag != null)
         {
             int pw = TextRenderer.MeasureText(g, tag, f.Label).Width + Ui.S(this, 12);
-            var pill = new Rectangle(tx + titleW + Ui.S(this, 10), ty + Ui.S(this, 1), pw, Ui.S(this, 18));
+            var pill = new Rectangle(tx + titleW + Ui.S(this, 10), ty + Ui.S(this, 1), pw, TitleH - Ui.S(this, 2));
             var c = tag == "INTEGRATED" ? Theme.IGpu : Theme.Gpu;
-            Gfx.FillRounded(g, pill, Ui.S(this, 9), Theme.WithAlpha(c, 40));
+            Gfx.FillRounded(g, pill, pill.Height / 2, Theme.WithAlpha(c, 40));
             Gfx.Text(g, tag, f.Label, c, pill, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
         if (detail != null)
-            Gfx.Text(g, detail, f.Small, Theme.TextDim, new Rectangle(tx, ty + Ui.S(this, 22), Width - tx - Ui.S(this, 16), Ui.S(this, 18)), TextFormatFlags.EndEllipsis);
+            Gfx.Text(g, detail, f.Small, Theme.TextDim, new Rectangle(tx, ty + TitleH + Ui.S(this, 2), Width - tx - Ui.S(this, 16), DetailH), TextFormatFlags.EndEllipsis);
     }
 
     protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
@@ -1134,8 +1213,13 @@ sealed class DragGhost : Form
 }
 
 /// <summary>A desktop panel preset in the gallery: a live thumbnail over a wallpaper-like backdrop, and its name.</summary>
-sealed class PresetCard : Control
+sealed class PresetCard : Control, ITextSized
 {
+    int NameH => Ui.Fit(this, 20, Ui.BodyLine);
+    int DescriptionH => Ui.Fit(this, 18, Ui.SmallLine);
+    int TextGrow => NameH + DescriptionH - Ui.S(this, 20) - Ui.S(this, 18);
+    public void FitText() => Size = new Size(Ui.S(this, 204), Ui.S(this, 196) + TextGrow);
+
     readonly Func<PanelLayout> _layout;
     readonly Func<Snapshot?> _snapshot;
     readonly string _name, _description;
@@ -1184,8 +1268,8 @@ sealed class PresetCard : Control
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(Parent?.BackColor ?? Theme.Bg);
-        var f = UiFonts.For(DeviceDpi);
-        var area = new Rectangle(Ui.S(this, 1), Ui.S(this, 1), Width - Ui.S(this, 3), Height - Ui.S(this, 50));
+        var f = Ui.Fonts(this);
+        var area = new Rectangle(Ui.S(this, 1), Ui.S(this, 1), Width - Ui.S(this, 3), Height - Ui.S(this, 50) - TextGrow);
         PanelBackdrop.Paint(g, area, Ui.S(this, 8));
 
         var layout = _layout();
@@ -1198,8 +1282,8 @@ sealed class PresetCard : Control
         using (var path = Gfx.RoundedPath(area, Ui.S(this, 8)))
         using (var pen = new Pen(Selected ? Theme.Cpu : _hover || Focused ? Theme.TextDim : Theme.Border, Selected || Focused ? Ui.S(this, 2) : 1))
             g.DrawPath(pen, path);
-        Gfx.Text(g, _name, Selected ? f.BodyBold : f.Body, Theme.Text, new Rectangle(0, area.Bottom + Ui.S(this, 7), Width, Ui.S(this, 20)));
-        Gfx.Text(g, _description, f.Small, Theme.TextDim, new Rectangle(0, area.Bottom + Ui.S(this, 27), Width, Ui.S(this, 18)), TextFormatFlags.EndEllipsis);
+        Gfx.Text(g, _name, Selected ? f.BodyBold : f.Body, Theme.Text, new Rectangle(0, area.Bottom + Ui.S(this, 7), Width, NameH));
+        Gfx.Text(g, _description, f.Small, Theme.TextDim, new Rectangle(0, area.Bottom + Ui.S(this, 7) + NameH, Width, DescriptionH), TextFormatFlags.EndEllipsis);
     }
 }
 
@@ -1215,8 +1299,11 @@ static class PanelBackdrop
 }
 
 /// <summary>A colour setting: a swatch and its value; click to choose. Null means automatic (the theme's colour).</summary>
-sealed class ColorPicker : Control
+sealed class ColorPicker : Control, ITextSized
 {
+    readonly int _width;
+    public void FitText() => Size = Ui.Field(this, _width, 40);
+
     readonly Func<Color> _automatic;
     bool _hover;
     Color? _value;
@@ -1228,7 +1315,7 @@ sealed class ColorPicker : Control
         _automatic = automatic;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.Selectable, true);
         SetStyle(ControlStyles.StandardDoubleClick, false); // else every second quick click is lost
-        Size = new Size(width, 32);
+        Size = new Size(_width = width, 32);
         Cursor = Cursors.Hand;
         TabStop = true;
         AccessibleRole = AccessibleRole.PushButton;
@@ -1285,7 +1372,7 @@ sealed class ColorPicker : Control
         var dot = new Rectangle(Ui.S(this, 8), (Height - d) / 2, d, d);
         using (var brush = new SolidBrush(_value ?? _automatic())) g.FillEllipse(brush, dot);
         using (var pen = new Pen(Theme.Border)) g.DrawEllipse(pen, dot);
-        var f = UiFonts.For(DeviceDpi);
+        var f = Ui.Fonts(this);
         Gfx.Text(g, _value is { } c ? PanelColor.ToHex(c) : "Automatic", f.Body, _value == null ? Theme.TextDim : Theme.Text,
                  Rectangle.FromLTRB(dot.Right + Ui.S(this, 8), 0, r.Right - Ui.S(this, 6), Height), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
     }

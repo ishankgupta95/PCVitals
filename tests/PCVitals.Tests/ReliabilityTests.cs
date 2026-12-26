@@ -7,6 +7,22 @@ using Xunit;
 
 namespace PCVitals.Tests;
 
+static class OwnFolder
+{
+    /// <summary>Before any test: settings and the log go to a folder of the tests' own, never the user's.</summary>
+    [System.Runtime.CompilerServices.ModuleInitializer]
+    internal static void Use()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "pcvitals-tests-" + Environment.ProcessId);
+        AppSettings.Dir = dir;
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            try { Directory.Delete(dir, recursive: true); }
+            catch (IOException) { }
+        };
+    }
+}
+
 /// <summary>Things that went wrong, or could: odd input, damaged files, clocks that jump, controls that lose clicks.</summary>
 public sealed class ReliabilityTests : IDisposable
 {
@@ -286,6 +302,233 @@ public sealed class ReliabilityTests : IDisposable
         Assert.Equal(0, Move(62, 162)); // still on it
         Assert.True(Move(600, 690) > 0); // off it again
     });
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr SendMessage(IntPtr hwnd, int msg, nint w, nint l);
+
+    [Fact]
+    public void The_dashboards_header_is_its_title_bar() => OnUi(() =>
+    {
+        using var form = new DashboardForm(AppSettings.CreateDefault(), true) { AllowClose = true, Opacity = 0.01, ShowInTaskbar = false };
+        void Settle() { for (int i = 0; i < 20; i++) { Application.DoEvents(); Thread.Sleep(10); } }
+        form.ShowAndActivate(Screen.PrimaryScreen!.WorkingArea.Location);
+        form.Update();
+        Settle();
+        var view = form.Controls.OfType<DashboardView>().Single();
+        using (var bmp = new Bitmap(view.Width, view.Height)) view.DrawToBitmap(bmp, view.ClientRectangle);
+        // No caption above the view, but still a frame at the bottom to resize by.
+        Assert.Equal(form.Top, view.PointToScreen(Point.Empty).Y);
+        Assert.True(form.Height > view.Height);
+
+        float s = form.DeviceDpi / 96f;
+        // Asks the view first, then the window, the way Windows does.
+        int At(float fromRight, float y)
+        {
+            var p = view.PointToScreen(new Point(view.Width - (int)(fromRight * s), (int)(y * s)));
+            nint l = (p.Y << 16) | (p.X & 0xFFFF);
+            var hit = SendMessage(view.Handle, 0x84, 0, l);
+            return (int)(hit == -1 ? SendMessage(form.Handle, 0x84, 0, l) : hit);
+        }
+        Assert.Equal(20, At(20, 16));    // close
+        Assert.Equal(9, At(69, 16));     // maximise (Windows 11 shows snap layouts for this one)
+        Assert.Equal(8, At(115, 16));    // minimise
+        Assert.Equal(1, At(160, 16));    // settings: an ordinary button
+        Assert.Equal(2, At(300, 30));    // drags the window
+        Assert.Equal(12, At(300, 2));    // resizes it
+        Assert.Equal(1, At(300, 200));   // the page
+
+        bool Wait(Func<bool> until)
+        {
+            for (int i = 0; i < 300 && !until(); i++) { Application.DoEvents(); Thread.Sleep(10); }
+            Settle();
+            return until();
+        }
+        void Click(int part)
+        {
+            SendMessage(form.Handle, 0xA1, part, 0);
+            SendMessage(form.Handle, 0xA2, part, 0);
+        }
+        var bounds = form.Bounds;
+        Click(9);
+        Assert.True(Wait(() => form.WindowState == FormWindowState.Maximized));
+        // Maximised, the header starts at the top of the screen, not above it.
+        Assert.InRange(view.PointToScreen(Point.Empty).Y - Screen.FromControl(form).WorkingArea.Top, 0, 1);
+        Click(9);
+        Assert.True(Wait(() => form.WindowState == FormWindowState.Normal));
+        Assert.Equal(bounds, form.Bounds);
+        Click(8);
+        Assert.True(Wait(() => form.WindowState == FormWindowState.Minimized));
+        form.ShowAndActivate(Point.Empty);
+        Assert.True(Wait(() => form.WindowState == FormWindowState.Normal));
+        Assert.Equal(bounds, form.Bounds);
+        // Pressing on one button and letting go on another does nothing.
+        SendMessage(form.Handle, 0xA1, 20, 0);
+        SendMessage(form.Handle, 0xA2, 9, 0);
+        Settle();
+        Assert.Equal(FormWindowState.Normal, form.WindowState);
+        form.AllowClose = false;
+        Click(20);
+        Assert.True(Wait(() => !form.Visible)); // hides; PC Vitals carries on
+        form.AllowClose = true;
+    });
+
+    [Fact]
+    public void The_settings_window_has_the_same_title_bar() => OnUi(() =>
+    {
+        using var form = new SettingsForm(new SettingsSearchTests.Host()) { Opacity = 0.01, ShowInTaskbar = false };
+        form.Show();
+        for (int i = 0; i < 20; i++) { Application.DoEvents(); Thread.Sleep(10); }
+        var bar = form.Controls.OfType<TitleStrip>().Single();
+        using (var bmp = new Bitmap(bar.Width, bar.Height)) bar.DrawToBitmap(bmp, bar.ClientRectangle);
+        Assert.Equal(form.PointToScreen(Point.Empty), bar.PointToScreen(Point.Empty));
+        Assert.Equal(form.Top, bar.PointToScreen(Point.Empty).Y);
+        Assert.Equal(form.ClientSize.Width, bar.Width);
+        // Nothing lies under it.
+        Assert.All(form.Controls.Cast<Control>().Where(c => c != bar), c => Assert.True(c.Top >= bar.Bottom));
+
+        float s = form.DeviceDpi / 96f;
+        int At(float fromRight, float y)
+        {
+            var p = bar.PointToScreen(new Point(bar.Width - (int)(fromRight * s), (int)(y * s)));
+            nint l = (p.Y << 16) | (p.X & 0xFFFF);
+            var hit = SendMessage(bar.Handle, 0x84, 0, l);
+            return (int)(hit == -1 ? SendMessage(form.Handle, 0x84, 0, l) : hit);
+        }
+        Assert.Equal((20, 9, 8, 2, 12), (At(20, 16), At(69, 16), At(115, 16), At(300, 20), At(300, 2)));
+
+        // A screen reader finds the buttons and can press them.
+        var close = bar.AccessibilityObject.GetChild(2)!;
+        Assert.Equal("Close", close.Name);
+        close.DoDefaultAction();
+        for (int i = 0; i < 300 && form.Visible; i++) { Application.DoEvents(); Thread.Sleep(10); }
+        Assert.False(form.Visible);
+    });
+
+    [Fact]
+    public void The_settings_window_follows_the_text_size() => OnUi(() =>
+    {
+        var host = new SettingsSearchTests.Host();
+        using var form = new SettingsForm(host, "appearance") { Opacity = 0.01, ShowInTaskbar = false };
+        void Settle() { for (int i = 0; i < 15; i++) { Application.DoEvents(); Thread.Sleep(5); } }
+        IEnumerable<Control> All(Control c) => c.Controls.Cast<Control>().SelectMany(x => All(x).Prepend(x));
+        var changed = typeof(SettingsForm).GetMethod("ApplyTextStyle", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        void Use(int percent)
+        {
+            DashText.Apply(new AppSettings { DashboardTextScale = percent });
+            changed.Invoke(form, null);
+            Settle();
+        }
+        try
+        {
+            form.Show();
+            Settle();
+            var controls = All(form).Where(c => c.Visible).ToList(); // pages not on show are laid out when they are
+            var sizes = controls.Select(c => c.Size).ToList();
+            var fonts = controls.Select(c => c.Font.Size).ToList();
+            var toggles = controls.OfType<ToggleSwitch>().Select(c => c.Size).ToList();
+            var window = form.Size;
+
+            Use(150);
+            Assert.All(controls.OfType<Label>().Select(l => l.Font.Size / fonts[controls.IndexOf(l)]), ratio => Assert.Equal(1.5, ratio, 2));
+            Assert.All(controls.OfType<TextBox>().Select(l => l.Font.Size / fonts[controls.IndexOf(l)]), ratio => Assert.Equal(1.5, ratio, 2));
+            Assert.Equal(window, form.Size);                                              // the window stays as it is,
+            Assert.Equal(toggles, controls.OfType<ToggleSwitch>().Select(c => c.Size));   // and so do the switches
+
+            Use(100);
+            Assert.Equal(sizes, controls.Select(c => c.Size)); // and back again, exactly
+        }
+        finally { DashText.Apply(new AppSettings()); }
+    });
+
+    [Fact]
+    public void Memory_use_is_there_before_the_modules_are_found()
+    {
+        using var hw = new HardwareService();
+        var all = new List<HardwareReading>();
+        hw.AddMemoryFromWindows(all);
+        hw.AddMemoryFromWindows(all); // not twice, nor next to the library's own
+        var memory = Assert.Single(all);
+        var summary = HardwareService.Summarize(all, null, new Dictionary<string, DriveDetails>(), new Dictionary<string, bool?>(), new HashSet<string>());
+        Assert.InRange(summary.RamLoad!.Value, 1, 100);
+        Assert.True(summary.RamUsedGb > 0.1);
+
+        // The same device and sensors as the library reports, so history, pins and names carry over.
+        var computer = new LibreHardwareMonitor.Hardware.Computer { IsMemoryEnabled = true };
+        computer.Open();
+        try
+        {
+            var theirs = computer.Hardware.Single(h => h.Identifier.ToString() == memory.Id);
+            theirs.Update();
+            Assert.Equal(theirs.Name, memory.Name);
+            Assert.Equal(theirs.Sensors.Select(s => (s.Identifier.ToString(), s.Name, s.SensorType)).Order(), memory.Sensors.Select(s => (s.Id, s.Name, s.Type)).Order());
+            Assert.Equal(theirs.Sensors.Single(s => s.SensorType == LibreHardwareMonitor.Hardware.SensorType.Load).Value!.Value, summary.RamLoad.Value, 3f);
+        }
+        finally { computer.Close(); }
+    }
+
+    [Theory]
+    [InlineData(100)]
+    [InlineData(200)]
+    public void Settings_controls_stay_inside_their_cards_in_a_narrow_window(int percent) => OnUi(() =>
+    {
+        DashText.Apply(new AppSettings { DashboardTextScale = percent });
+        try
+        {
+            using var form = new SettingsForm(new SettingsSearchTests.Host(), "taskbar") { Opacity = 0.01, ShowInTaskbar = false };
+            IEnumerable<Control> All(Control c) => c.Controls.Cast<Control>().SelectMany(x => All(x).Prepend(x));
+            form.Show();
+            form.Size = form.MinimumSize;
+            var nav = All(form).OfType<NavList>().First();
+            foreach (var page in new[] { "taskbar", "panel", "alerts", "appearance", "general" })
+            {
+                nav.Select(page);
+                for (int i = 0; i < 5; i++) Application.DoEvents();
+                foreach (var card in All(form).OfType<Card>().Where(c => c.Visible))
+                    foreach (Control inside in card.Controls)
+                        Assert.True(card.ClientRectangle.Contains(inside.Bounds), $"{page}: '{card.Title}' {inside.Bounds} in {card.Size}");
+            }
+        }
+        finally { DashText.Apply(new AppSettings()); }
+    });
+
+    [Fact]
+    public void Readings_pc_vitals_adds_have_a_min_and_max()
+    {
+        using var hw = new HardwareService();
+        var add = typeof(HardwareService).GetMethod("Synthetic", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        SensorReading Read(string name, float? v) => (SensorReading)add.Invoke(hw, new object?[] { "/gpu/0", "throughput/" + name, name, SensorType.Throughput, v })!;
+        Read("rx", 50);
+        Read("rx", 10);
+        Assert.Equal((10f, 90f, 90f), Read("rx", 90) is var r ? (r.Min, r.Max, r.Value) : default);
+        Assert.Equal((10f, 90f), Read("rx", null) is var gone ? (gone.Min, gone.Max) : default);
+        Assert.Equal((7f, 7f), Read("tx", 7) is var tx ? (tx.Min, tx.Max) : default);
+    }
+
+    [Fact]
+    public void Sensors_sharing_an_id_keep_their_own_average()
+    {
+        using var hw = new HardwareService();
+        var average = typeof(HardwareService).GetMethod("Average", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        float? Add(string name, float v) => (float?)average.Invoke(hw, new object?[] { "/gpu-nvidia/0/load/3", name, v });
+        Add("GPU Bus", 100);
+        Assert.Equal(12f, Add("GPU Memory", 12));
+        Assert.Equal(75f, Add("GPU Bus", 50));
+        Assert.Equal(13f, Add("GPU Memory", 14));
+    }
+
+    [Fact]
+    public void Gpu_counters_dont_hold_up_the_window()
+    {
+        var p = new ProcessStats();
+        p.Sample(); // the process list alone, to warm it up
+        var sw = Stopwatch.StartNew();
+        p.Sample(includeGpu: true);
+        Assert.True(sw.ElapsedMilliseconds < 200, $"took {sw.ElapsedMilliseconds} ms"); // opening them alone took 500 ms
+        Assert.NotEmpty(p.Apps);
+        p.Pause(); // closed again while they are still opening
+        p.Sample(includeGpu: true);
+        p.Pause();
+    }
 
     [Fact]
     public void A_picked_sound_file_can_be_listed_and_selected() => OnUi(() =>

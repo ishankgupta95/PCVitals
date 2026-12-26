@@ -46,6 +46,20 @@ public sealed class HardwareService : IDisposable
 
     /// <summary>What the poll thread is doing now, so a driver call that never returns can be named in the log.</summary>
     public string Stage => _stage;
+    long _stageSince = Environment.TickCount64;
+
+    /// <summary>Notes what comes next, and in the log what took long, so a slow start can be traced to a device.</summary>
+    void Enter(string stage)
+    {
+        long now = Environment.TickCount64, took = now - _stageSince;
+        if (took >= SlowStageMs && _stage != Waiting)
+            LogOnce("slow:" + _stage, $"Slow: \"{_stage}\" took {took / 1000.0:0.0} s.");
+        _stage = stage;
+        _stageSince = now;
+    }
+
+    const int SlowStageMs = 3000;
+    const string Waiting = "waiting for the next poll";
 
     public Snapshot? Latest => _latest;
     public int IntervalMs { get; set; } = 1000;
@@ -53,6 +67,11 @@ public sealed class HardwareService : IDisposable
     public string? PreferredGpuId { get; set; }
     /// <summary>True while the dashboard is open: poll every device on every tick.</summary>
     public bool DetailedMode { get; set; }
+    /// <summary>
+    /// The dashboard may already be open when the app starts. Its extras wait for the second poll, so that the first
+    /// reading comes as soon as it does without a dashboard. (Diagnostics read everything from the start.)
+    /// </summary>
+    bool Detailed => DetailedMode && (!_lean || _latest != null);
     /// <summary>True when a visible item shows drive stats, so drives are polled more often.</summary>
     public bool NeedStorage { get; set; }
     /// <summary>True when the board item is on the taskbar, so the sensor chip is polled every tick.</summary>
@@ -82,7 +101,8 @@ public sealed class HardwareService : IDisposable
     readonly bool _lean;
     bool _nvmlBlocked;
     readonly NvmlFeed _nvmlFeed = new();
-    readonly Dictionary<string, (float Min, float Max)> _estimatedRange = new();
+    /// <summary>Lowest and highest value of the readings PC Vitals adds itself, by sensor id (poll thread only).</summary>
+    readonly Dictionary<string, (float Min, float Max)> _ranges = new();
 
     /// <summary>Watts per 1% of NVAPI's "GPU Power" reading, keyed by GPU name.</summary>
     public Dictionary<string, float> PowerPerPercent { get; } = new();
@@ -144,9 +164,8 @@ public sealed class HardwareService : IDisposable
     /// <summary>Clears a sensor's min, max and session average.</summary>
     public void ResetMinMax(string sensorId) => Enqueue(computer =>
     {
-        _averages.Remove(sensorId);
-        if (sensorId.StartsWith("/pcvitals/", StringComparison.Ordinal))
-            _estimatedRange.Remove(SensorKey.HardwarePart(sensorId));
+        foreach (var key in _averages.Keys.Where(k => k.Id == sensorId).ToList()) _averages.Remove(key);
+        _ranges.Remove(sensorId);
         foreach (var sensor in AllSensors(computer.Hardware))
         {
             if (IdOf(sensor) != sensorId) continue;
@@ -229,16 +248,17 @@ public sealed class HardwareService : IDisposable
     void Loop()
     {
         var qos = new PollerQos();
-        SetEfficiency(true);
-        long lastStart = 0;
+        long started0 = Environment.TickCount64, lastStart = 0;
         int polls = 0;
         while (_running)
         {
             var started = Environment.TickCount64;
             // Under a full load (a render, a compile) an EcoQoS thread waits seconds for a turn unless PC Vitals has the
             // focus, so readings froze. While the PC is busy, or a poll ran late, the poller leaves efficiency mode.
-            // The first polls open the hardware and take seconds anyway; judge lateness from the third on.
-            if (++polls > 2 && qos.Next(Latest?.Summary.CpuLoad, started - lastStart, IntervalMs) is { } efficient)
+            // The first two polls open the hardware, with someone waiting for them: they run at full speed, and lateness
+            // is judged from the third on.
+            if (++polls == 3) SetEfficiency(true);
+            if (polls > 2 && qos.Next(Latest?.Summary.CpuLoad, started - lastStart, IntervalMs) is { } efficient)
                 SetEfficiency(efficient);
             lastStart = started;
             Snapshot? snap = null;
@@ -251,6 +271,7 @@ public sealed class HardwareService : IDisposable
                 // A misbehaving sensor driver must never take the tray app down, but leave a trace.
                 LogOnce("poll:" + ex.GetType().Name + ex.TargetSite?.Name, "Sensor poll failed (continuing): " + ex);
             }
+            if (polls == 1 && snap != null) Program.Log($"First reading after {(Environment.TickCount64 - started0) / 1000.0:0.0} s.");
             if (snap != null)
                 foreach (var consumer in _consumers)
                 {
@@ -281,13 +302,13 @@ public sealed class HardwareService : IDisposable
         if (!_opened)
         {
             if (_lean) _nvmlBlocked = NvmlBlocker.Block();
-            _stage = "opening the hardware library";
+            Enter("opening the hardware library");
             _computer.Open();
             _opened = true;
             // One group at a time, so the log can name one that hangs, and one that fails doesn't take the rest with it.
             EnableGroup("motherboard", () => _computer.IsMotherboardEnabled = true);
             EnableGroup("processor", () => _computer.IsCpuEnabled = true);
-            EnableGroup("memory", () => _computer.IsMemoryEnabled = true);
+            FindMemory();
             EnableGroup("graphics card", () => _computer.IsGpuEnabled = true);
             EnableGroup("network", () => _computer.IsNetworkEnabled = true);
             // The memory/CPU optimisations reach into LibreHardwareMonitor internals. If an update
@@ -305,7 +326,7 @@ public sealed class HardwareService : IDisposable
         // The dashboard shows everything, including NVML-only PCIe throughput: stream it from a
         // helper process while the dashboard is open, so NVML's memory leaves with the helper.
         // NVML would wake a sleeping card, so the helper only runs while one is awake.
-        if (_nvmlBlocked) _nvmlFeed.SetWanted(DetailedMode, _computer.Hardware.Any(h => h.HardwareType == HardwareType.GpuNvidia && !_sleepingGpus.Contains(IdOf(h))));
+        if (_nvmlBlocked) _nvmlFeed.SetWanted(Detailed, _computer.Hardware.Any(h => h.HardwareType == HardwareType.GpuNvidia && !_sleepingGpus.Contains(IdOf(h))));
         RunCommands();
         UpdateHardware();
 
@@ -313,6 +334,7 @@ public sealed class HardwareService : IDisposable
         ReadLinks();
         var all = new List<HardwareReading>();
         foreach (var hw in _computer.Hardware) Collect(hw, all);
+        if (_findingMemory != null) AddMemoryFromWindows(all);
 
         // A card without NVAPI's power percentage can't be estimated: fall back to NVML for it.
         // Checked once at startup only, so a single missed reading can't trigger it later.
@@ -383,7 +405,7 @@ public sealed class HardwareService : IDisposable
         // Snapshots carry the short window the taskbar/tiles draw; the dashboard asks for longer ranges.
         var snap = new Snapshot(DateTime.Now, display, summary, _history.Recent(HistoryLength), all);
         _latest = snap;
-        _stage = "waiting for the next poll";
+        Enter(Waiting);
         return snap;
     }
 
@@ -404,12 +426,12 @@ public sealed class HardwareService : IDisposable
             bool first = _seen.Add(hw);
             int everyMs = hw.HardwareType switch
             {
-                HardwareType.Storage => DetailedMode ? 0 : NeedStorage ? 5000 : 30000,
-                HardwareType.Memory when hw.Sensors.Any(s => s.SensorType == SensorType.Timing) => DetailedMode ? 5000 : 15000,
-                HardwareType.Motherboard => DetailedMode || NeedBoard ? 0 : 3000,
-                HardwareType.Battery => DetailedMode || NeedBattery ? 0 : 5000,
+                HardwareType.Storage => Detailed ? 0 : NeedStorage ? 5000 : 30000,
+                HardwareType.Memory when hw.Sensors.Any(s => s.SensorType == SensorType.Timing) => Detailed ? 5000 : 15000,
+                HardwareType.Motherboard => Detailed || NeedBoard ? 0 : 3000,
+                HardwareType.Battery => Detailed || NeedBattery ? 0 : 5000,
                 HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel
-                    when _primaryGpuId != null && IdOf(hw) != _primaryGpuId => DetailedMode || NeedSecondGpu ? 0 : 5000,
+                    when _primaryGpuId != null && IdOf(hw) != _primaryGpuId => Detailed || NeedSecondGpu ? 0 : 5000,
                 _ => 0,
             };
             // A sensor pinned to the taskbar should update like the built-in items (drives stay at 5 s).
@@ -424,10 +446,10 @@ public sealed class HardwareService : IDisposable
             bool power = first || _tick % Math.Max(1, PinGate.PowerEveryMs / Math.Max(1, IntervalMs)) == 0;
             // Hard drives and USB drives: usually just the activity counters (see DrivePolling).
             if (hw.HardwareType == HardwareType.Storage &&
-                !_drivePolling.NeedsFullUpdate(hw, first, watched: DetailedMode || NeedStorage || _trackedDevices.Contains(IdOf(hw))))
+                !_drivePolling.NeedsFullUpdate(hw, first, watched: Detailed || NeedStorage || _trackedDevices.Contains(IdOf(hw))))
                 continue;
-            _stage = hw.Name;
-            UpdateDevice(hw, DetailedMode, connectorPins: DetailedMode || Volatile.Read(ref _tracked).Any(k => PinGate.IsPinSensor(k.SensorName)), power: power);
+            Enter(hw.Name);
+            UpdateDevice(hw, Detailed, connectorPins: Detailed || Volatile.Read(ref _tracked).Any(k => PinGate.IsPinSensor(k.SensorName)), power: power);
             if (hw.HardwareType == HardwareType.Storage) ReadDriveDetails(hw);
         }
     }
@@ -525,7 +547,7 @@ public sealed class HardwareService : IDisposable
     void ReadGpuDetails(IHardware hw, string id)
     {
         long now = Environment.TickCount64;
-        if (_gpuDetailsRead.TryGetValue(id, out var at) && (!DetailedMode || now - at < 60000)) return;
+        if (_gpuDetailsRead.TryGetValue(id, out var at) && (!Detailed || now - at < 60000)) return;
         _gpuDetailsRead[id] = now;
         try
         {
@@ -572,7 +594,7 @@ public sealed class HardwareService : IDisposable
     /// <summary>Wi-Fi status every 5 s (every poll while the dashboard is open): a local query, no network traffic.</summary>
     void ReadWifi()
     {
-        if (!DetailedMode && _tick - _wifiTick < Math.Max(1, 5000 / Math.Max(1, IntervalMs))) return;
+        if (!Detailed && _tick - _wifiTick < Math.Max(1, 5000 / Math.Max(1, IntervalMs))) return;
         _wifiTick = _tick;
         try
         {
@@ -857,9 +879,59 @@ public sealed class HardwareService : IDisposable
         EnableGroup("battery", () => _computer.IsBatteryEnabled = true);
     }
 
+    /// <summary>
+    /// Asking the memory modules what they are takes over 2 s on some boards (a slow bus, one address at a time), most of
+    /// the wait for the first reading. So the running app looks for them in the background: the library sets a group up
+    /// on its own and adds it to the device list under a lock when it is ready. Diagnostics wait for them.
+    /// </summary>
+    void FindMemory()
+    {
+        if (_thread == null)
+        {
+            EnableGroup("memory", () => _computer.IsMemoryEnabled = true);
+            return;
+        }
+        _findingMemory = Task.Factory.StartNew(() =>
+        {
+            long started = Environment.TickCount64;
+            try { _computer.IsMemoryEnabled = true; }
+            catch (Exception ex) { LogOnce("group:memory", $"Couldn't open hardware group \"memory\" (continuing without it): {ex}"); }
+            Program.Log($"Memory modules looked up in {(Environment.TickCount64 - started) / 1000.0:0.0} s, in the background.");
+        }, TaskCreationOptions.LongRunning);
+    }
+
+    Task? _findingMemory;
+
+    /// <summary>Memory use, the way the library reports it, until its own memory devices are there.</summary>
+    internal void AddMemoryFromWindows(List<HardwareReading> all)
+    {
+        const string Id = "/ram";
+        if (all.Any(h => h.Id == Id)) return;
+        var status = new MemoryStatus { Length = (uint)System.Runtime.InteropServices.Marshal.SizeOf<MemoryStatus>() };
+        if (!GlobalMemoryStatusEx(ref status) || status.TotalPhysical == 0) return;
+        const float GB = 1024f * 1024 * 1024;
+        SensorReading Reading(string id, string name, SensorType type, float value) => new(Id + id, name, type, value, value, value, value);
+        all.Add(new HardwareReading(Id, "Total Memory", HardwareType.Memory, new[]
+        {
+            Reading("/data/0", "Memory Used", SensorType.Data, (status.TotalPhysical - status.AvailablePhysical) / GB),
+            Reading("/data/1", "Memory Available", SensorType.Data, status.AvailablePhysical / GB),
+            Reading("/load/0", "Memory", SensorType.Load, 100f - 100f * status.AvailablePhysical / status.TotalPhysical),
+        }));
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    struct MemoryStatus
+    {
+        public uint Length, Load;
+        public ulong TotalPhysical, AvailablePhysical, TotalPageFile, AvailablePageFile, TotalVirtual, AvailableVirtual, AvailableExtended;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
+
     void EnableGroup(string name, Action enable)
     {
-        _stage = "looking for: " + name;
+        Enter("looking for: " + name);
         try { enable(); }
         catch (Exception ex) { LogOnce("group:" + name, $"Couldn't open hardware group \"{name}\" (continuing without it): {ex}"); }
     }
@@ -927,13 +999,14 @@ public sealed class HardwareService : IDisposable
     static string IdOf(IHardware h) => HardwareIds.GetValue(h, x => x.Identifier.ToString());
 
     /// <summary>Running sum and count per sensor id, for the session average (poll thread only).</summary>
-    readonly Dictionary<string, (double Sum, long Count)> _averages = new();
+    // By name too: the library gives some pairs of sensors one id (NVIDIA's "GPU Bus" and "GPU Memory" load).
+    readonly Dictionary<(string Id, string Name), (double Sum, long Count)> _averages = new();
     /// <summary>Device id → id of the top-level device it is polled through (sub-hardware like Super I/O chips).</summary>
     readonly Dictionary<string, string> _topOf = new();
 
-    float? Average(string id, float? value)
+    float? Average(string id, string name, float? value)
     {
-        ref var acc = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_averages, id, out _);
+        ref var acc = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_averages, (id, name), out _);
         if (value is { } v)
         {
             acc.Sum += v;
@@ -942,10 +1015,13 @@ public sealed class HardwareService : IDisposable
         return acc.Count > 0 ? (float)(acc.Sum / acc.Count) : null;
     }
 
-    SensorReading Synthetic(string hardwareId, string sensor, string name, SensorType type, float? value, float? min = null, float? max = null)
+    SensorReading Synthetic(string hardwareId, string sensor, string name, SensorType type, float? value)
     {
         var id = SyntheticIds.For(hardwareId, sensor);
-        return new SensorReading(id, name, type, value, min, max, Average(id, value));
+        if (Clean(value) is { } v)
+            _ranges[id] = _ranges.TryGetValue(id, out var r) ? (Math.Min(r.Min, v), Math.Max(r.Max, v)) : (v, v);
+        (float Min, float Max)? range = _ranges.TryGetValue(id, out var known) ? known : null;
+        return new SensorReading(id, name, type, value, range?.Min, range?.Max, Average(id, name, value));
     }
 
     void Collect(IHardware hw, List<HardwareReading> into, string? top = null)
@@ -959,7 +1035,7 @@ public sealed class HardwareService : IDisposable
             {
                 var id = IdOf(s);
                 var value = Clean(s.Value);
-                return new SensorReading(id, s.Name, s.SensorType, value, Clean(s.Min), Clean(s.Max), Average(id, value));
+                return new SensorReading(id, s.Name, s.SensorType, value, Clean(s.Min), Clean(s.Max), Average(id, s.Name, value));
             })
             .ToList();
         var reading = new HardwareReading(IdOf(hw), hw.Name, hw.HardwareType, sensors);
@@ -1025,9 +1101,7 @@ public sealed class HardwareService : IDisposable
         lock (PowerPerPercent)
             if (!PowerPerPercent.TryGetValue(key, out ratio) || ratio <= 0) return;
         float watts = pct.Value * ratio;
-        var range = _estimatedRange.TryGetValue(gpu.Id, out var r) ? (Math.Min(r.Min, watts), Math.Max(r.Max, watts)) : (watts, watts);
-        _estimatedRange[gpu.Id] = range;
-        sensors.Add(Synthetic(gpu.Id, "power/board", "GPU Board Power", SensorType.Power, watts, range.Item1, range.Item2));
+        sensors.Add(Synthetic(gpu.Id, "power/board", "GPU Board Power", SensorType.Power, watts));
     }
 
     /// <summary>Loads NVML (permanently) by re-creating the GPU devices with it available.</summary>
@@ -1303,6 +1377,11 @@ public sealed class HardwareService : IDisposable
             // The poller is stuck in a driver. Closing the library now could wait on the same driver forever, on the
             // UI thread, leaving an invisible process that blocks the next start. Windows frees it all at exit.
             Program.Log($"The sensor poller didn't stop (stuck at: {_stage}); exiting without closing the hardware library.");
+            return;
+        }
+        if (_findingMemory?.Wait(3000) == false)
+        {
+            Program.Log("Still looking for memory modules; exiting without closing the hardware library.");
             return;
         }
         if (_nvmlBlocked) NvmlBlocker.Unblock(); // otherwise Close() tries to shut down an NVML that never started

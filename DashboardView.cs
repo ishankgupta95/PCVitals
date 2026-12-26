@@ -10,7 +10,7 @@ namespace PCVitals;
 /// processes, then every sensor). Fully owner-drawn so a few hundred live values repaint without
 /// flicker or a control per row.
 /// </summary>
-sealed class DashboardView : Control
+sealed class DashboardView : Control, ITitleBar
 {
     static readonly SensorType[] GroupOrder =
     {
@@ -66,6 +66,8 @@ sealed class DashboardView : Control
     /// <summary>Everything drawn differently under the mouse, noted while painting, so moving the mouse repaints only when that changes.</summary>
     readonly List<Rectangle> _hovers = new();
     UiFonts _f = null!;
+    /// <summary>Icons keep their size whatever the text size.</summary>
+    UiFonts _icons = UiFonts.For(96);
     static string? _osName;
 
     public event Action? RestartAsAdminRequested;
@@ -86,6 +88,49 @@ sealed class DashboardView : Control
     /// <summary>The last unexpected shutdown, or null while the Windows log is being read. Replaced for README screenshots.</summary>
     internal Func<ShutdownReport?> Shutdown { get; set; }
     public int ContentHeight => _contentHeight;
+
+    TitleBarState? _titleBar;
+    readonly TitleBarButtons _titleButtons = new();
+    int HeaderHeight => S(TitleBarButtons.RowHeight);
+
+    /// <summary>Set by the dashboard window, whose title bar the header is; null draws a header without window buttons.</summary>
+    public TitleBarState? TitleBar
+    {
+        get => _titleBar;
+        set
+        {
+            if (_titleBar == value) return;
+            _titleBar = value;
+            Invalidate(new Rectangle(0, 0, Width, HeaderHeight));
+        }
+    }
+
+    /// <summary>A window button was used from the keyboard or a screen reader (the mouse goes to the window).</summary>
+    public event Action<TitleBarButton>? WindowButtonPressed;
+
+    public TitleBarButton? TitleBarButtonAt(Point p) => _titleButtons.At(p);
+
+    /// <summary>Whether the window is dragged from here: the header, except what can be clicked in it.</summary>
+    public bool IsTitleBar(Point p) => _titleBar != null && p.Y < HeaderHeight && !_hits.Any(h => h.Rect.Contains(p));
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        TitleBarButtons.PassToWindow(ref m, this, this);
+    }
+
+    string? _waitingFor;
+
+    /// <summary>What the first reading is waiting for, when it takes long.</summary>
+    public string? WaitingFor
+    {
+        set
+        {
+            if (_waitingFor == value) return;
+            _waitingFor = value;
+            if (_snap == null) Invalidate();
+        }
+    }
 
     public DashboardView(AppSettings settings, bool isAdmin)
     {
@@ -147,7 +192,13 @@ sealed class DashboardView : Control
         return true;
     }
 
-    int S(float v) => (int)Math.Round(v * DashText.Dpi(DeviceDpi) / 96f);
+    int S(float v) => (int)Math.Round(v * DeviceDpi / 96f);
+    /// <summary>S(box), or more when text that is <paramref name="text"/> high or wide at 100% has outgrown it.</summary>
+    int Fit(float box, float text) => DashText.Fit(box, text, DeviceDpi);
+    /// <summary>How much more than S(box) that is: what lies below moves down by it.</summary>
+    int Grow(float box, float text) => Fit(box, text) - S(box);
+    // The heights of one line of text at 100%.
+    const int BigLine = 36, HeadingLine = 28, MidLine = 23, BodyLine = 18, SmallLine = 16, LabelLine = 14;
 
     // ---- Page model -------------------------------------------------------------------------
 
@@ -290,6 +341,7 @@ sealed class DashboardView : Control
     protected override void OnPaint(PaintEventArgs e)
     {
         _f = DashText.Fonts(DeviceDpi);
+        _icons = UiFonts.For(DeviceDpi);
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(Theme.Bg);
@@ -298,18 +350,21 @@ sealed class DashboardView : Control
         _hovers.Clear();
         _plot = Rectangle.Empty;
 
-        int w = ClientSize.Width, h = ClientSize.Height, headerH = S(58);
+        int w = ClientSize.Width, h = ClientSize.Height, headerH = HeaderHeight;
         if (_snap == null)
         {
             DrawHeader(g, w, headerH);
-            Gfx.Text(g, "Reading sensors…", _f.Body, DashText.TextDim, new Rectangle(0, h / 2 - S(10), w, S(24)), TextFormatFlags.HorizontalCenter);
+            Gfx.Text(g, "Reading sensors…", _f.Body, DashText.TextDim, new Rectangle(0, h / 2 - S(10), w, Fit(24, BodyLine)), TextFormatFlags.HorizontalCenter);
+            if (_waitingFor != null)
+                Gfx.Text(g, $"This is taking longer than usual ({_waitingFor})", _f.Small, DashText.TextFaint, new Rectangle(0, h / 2 + S(16) + Grow(24, BodyLine), w, Fit(20, SmallLine)), TextFormatFlags.HorizontalCenter);
             return;
         }
 
         var pages = BuildPages(_snap);
         var page = pages.FirstOrDefault(p => p.Key == _settings.DashboardPage) ?? pages[0];
 
-        int railW = S(236);
+        // Wider only once the text is too large for a line like "↓ 1.1 MB/s  ↑ 7.5 KB/s".
+        int railW = Math.Min(S(124) + Fit(112, 90), Math.Max(S(236), w * 3 / 10));
         DrawRail(g, pages, page, new Rectangle(0, headerH, railW, h - headerH));
 
         int contentX = railW + S(6);
@@ -337,10 +392,23 @@ sealed class DashboardView : Control
         using (var bg = new SolidBrush(Theme.Bg)) g.FillRectangle(bg, 0, 0, width, height);
         using (var line = new Pen(Theme.Border)) g.DrawLine(line, 0, height - 1, width, height - 1);
 
-        int pad = S(18);
-        Gfx.Text(g, "PC Vitals", _f.Title, DashText.Text, new Rectangle(pad, S(10), S(300), S(24)));
-        var uptime = Fmt.Duration(Environment.TickCount64 / 1000f);
-        Gfx.Text(g, $"{MachineLabel ?? Environment.MachineName}  ·  up {uptime}", _f.Sub, DashText.TextDim, new Rectangle(pad, S(33), S(360), S(18)));
+        // Settings, left of the window buttons when the header is the title bar.
+        int btn = S(32), right = width - S(6);
+        if (_titleBar is { } bar)
+        {
+            right = _titleButtons.Draw(g, bar, width, DeviceDpi, DashText.Text, DashText.TextFaint);
+            foreach (var (button, rect, name) in _titleButtons.All) _hits.Add((rect, () => WindowButtonPressed?.Invoke(button), name));
+        }
+        var gear = new Rectangle(right - btn - S(6), (height - btn) / 2, btn, btn);
+        DrawIconButton(g, gear, "\uE713", DashText.TextDim, "Settings", () => SettingsRequested?.Invoke());
+
+        int logo = S(18), x = S(16), space = gear.Left - S(12);
+        Gfx.Logo(g, new Rectangle(x, (height - logo) / 2, logo, logo));
+        x += logo + S(10);
+        Gfx.Text(g, "PC Vitals", _f.BodyBold, _titleBar is { Active: false } ? DashText.TextFaint : DashText.Text, new Rectangle(x, 0, space - x, height), TextFormatFlags.VerticalCenter);
+        x += Gfx.TextWidth(g, "PC Vitals", _f.BodyBold) + S(14);
+        var detail = $"{MachineLabel ?? Environment.MachineName}  ·  up {Fmt.Duration(Environment.TickCount64 / 1000f)}";
+        int detailEnd = x + Gfx.TextWidth(g, detail, _f.Small);
 
         // At most one banner: missing admin rights first, then a missing PawnIO driver.
         (string Text, Action Action)? banner = null;
@@ -349,18 +417,17 @@ sealed class DashboardView : Control
         if (banner is { } b)
         {
             int ww = Gfx.TextWidth(g, b.Text, _f.Small) + S(20);
-            var r = new Rectangle((width - ww) / 2, S(16), ww, S(26));
+            // Centred, or as near as the rest leaves room for; in a narrow window it replaces the PC's name.
+            if (detailEnd + S(12) + ww > space) detailEnd = 0;
+            int left = Math.Max(Math.Max(x, detailEnd + S(12)), Math.Min((width - ww) / 2, space - ww));
+            var r = new Rectangle(left, (height - Fit(26, SmallLine)) / 2, Math.Min(ww, space - left), Fit(26, SmallLine));
             Gfx.FillRounded(g, r, S(13), Theme.WithAlpha(Theme.Warn, Hovered(r) ? 60 : 36));
             // The light theme's amber is ~3.3:1 on its own tint; a darker amber reads at ~5.5:1.
             var ink = Theme.IsLight ? Color.FromArgb(128, 78, 0) : Theme.Warn;
-            Gfx.Text(g, b.Text, _f.Small, ink, r, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            Gfx.Text(g, b.Text, _f.Small, ink, r, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
             _hits.Add((r, b.Action, b.Text));
         }
-
-        // The window's own title bar has close, minimise and maximise; the header only adds Settings.
-        int btn = S(32);
-        var gear = new Rectangle(width - pad - btn + S(6), S(13), btn, btn);
-        DrawIconButton(g, gear, "", DashText.TextDim, "Settings", () => SettingsRequested?.Invoke());
+        if (detailEnd > 0) Gfx.Text(g, detail, _f.Small, DashText.TextDim, new Rectangle(x, 0, space - x, height), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
     }
 
     public const string PawnIoUrl = "https://pawnio.eu/";
@@ -378,7 +445,7 @@ sealed class DashboardView : Control
     void DrawIconButton(Graphics g, Rectangle r, string glyph, Color color, string name, Action onClick)
     {
         if (Hovered(r)) Gfx.FillRounded(g, r, S(6), Theme.SurfaceHover);
-        Gfx.Text(g, glyph, _f.Icon, color, r, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        Gfx.Text(g, glyph, _icons.Icon, color, r, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         _hits.Add((r, onClick, name));
     }
 
@@ -388,7 +455,7 @@ sealed class DashboardView : Control
     {
         using (var bg = new SolidBrush(Theme.Rail)) g.FillRectangle(bg, area);
         int pad = S(8);
-        int entryH = Math.Min(S(64), (area.Height - pad * 2) / Math.Max(1, pages.Count));
+        int entryH = Math.Min(Fit(64, 3 * SmallLine + 10), (area.Height - pad * 2) / Math.Max(1, pages.Count));
         int y = area.Top + pad;
         foreach (var p in pages)
         {
@@ -415,11 +482,11 @@ sealed class DashboardView : Control
             }
             else
             {
-                Gfx.Text(g, p.Glyph, _f.IconLarge, p.Accent, thumb, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                Gfx.Text(g, p.Glyph, _icons.IconLarge, p.Accent, thumb, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
 
             int tx = thumb.Right + S(10), tw = r.Right - tx - S(6);
-            int lineH = S(17);
+            int lineH = Fit(17, SmallLine);
             // Many devices, a short window or large text squeeze the entries: leave lines out rather than overlap them.
             int lines = Math.Clamp(r.Height / lineH, 1, 3);
             int ty = r.Top + (r.Height - lineH * lines) / 2;
@@ -438,10 +505,10 @@ sealed class DashboardView : Control
     int DrawOverview(Graphics g, List<Page> pages, int x, int y, int w)
     {
         y += S(14);
-        Gfx.Text(g, "Overview", _f.Heading, DashText.Text, new Rectangle(x, y, w, S(30)));
-        y += S(34);
-        Gfx.Text(g, "Everything at a glance. Pick a device on the left for details.", _f.Sub, DashText.TextDim, new Rectangle(x, y, w, S(18)));
-        y += S(30);
+        Gfx.Text(g, "Overview", _f.Heading, DashText.Text, new Rectangle(x, y, w, Fit(30, HeadingLine)));
+        y += S(34) + Grow(30, HeadingLine);
+        Gfx.Text(g, "Everything at a glance. Pick a device on the left for details.", _f.Sub, DashText.TextDim, new Rectangle(x, y, w, Fit(18, SmallLine)), TextFormatFlags.EndEllipsis);
+        y += S(30) + Grow(18, SmallLine);
 
         var s = _snap!.Summary;
         var tiles = new (WidgetKind Kind, string? Page)[]
@@ -451,7 +518,7 @@ sealed class DashboardView : Control
         }.Select(t => (View: Vitals.Build(t.Kind, null, _snap), t.Page)).Where(t => t.View != null).ToList();
 
         int gap = S(10), cols = 3;
-        int tileW = (w - gap * (cols - 1)) / cols, tileH = S(108);
+        int tileW = (w - gap * (cols - 1)) / cols, tileH = S(108) + Grow(17, SmallLine) + Grow(38, BigLine) + Grow(18, SmallLine);
         for (int i = 0; i < tiles.Count; i++)
         {
             var r = new Rectangle(x + (i % cols) * (tileW + gap), y + (i / cols) * (tileH + gap), tileW, tileH);
@@ -489,12 +556,13 @@ sealed class DashboardView : Control
         var favorites = _snap!.Catalog.All.Where(e => _settings.IsFavorite(e.Id)).ToList();
         if (favorites.Count == 0) return y;
 
-        int rowH = S(26);
-        var card = new Rectangle(x, y, w, S(44) + favorites.Count * rowH + S(8));
+        int rowH = Fit(26, BodyLine), titleGrow = Grow(16, LabelLine);
+        int nameW = Fit(260, 180), valueW = Fit(114, 80);
+        var card = new Rectangle(x, y, w, S(44) + titleGrow + favorites.Count * rowH + S(8));
         if (card.Bottom < _viewport.Top || card.Top > _viewport.Bottom) return card.Bottom + S(14);
         Gfx.FillRounded(g, card, S(10), Theme.Surface);
-        Gfx.Text(g, "FAVOURITES", _f.Label, DashText.TextFaint, new Rectangle(x + S(16), y + S(14), w, S(16)));
-        int ry = y + S(40);
+        Gfx.Text(g, "FAVOURITES", _f.Label, DashText.TextFaint, new Rectangle(x + S(16), y + S(14), w, Fit(16, LabelLine)));
+        int ry = y + S(40) + titleGrow;
         foreach (var e in favorites)
         {
             var row = new Rectangle(x + S(8), ry, w - S(16), rowH);
@@ -502,11 +570,11 @@ sealed class DashboardView : Control
             var name = _settings.SensorName(e.Id, e.Sensor.Name);
             var value = Fmt.Sensor(e.Sensor.Type, e.Sensor.Value);
             using (var dot = new SolidBrush(Theme.ForHardware(e.Hardware.Type))) g.FillEllipse(dot, x + S(16), ry + rowH / 2 - S(3), S(7), S(7));
-            Gfx.Text(g, name, _f.Body, DashText.Text, new Rectangle(x + S(30), ry, S(260), rowH), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-            Gfx.Text(g, HardwareService.ShortName(e.Hardware.Name), _f.Small, DashText.TextFaint, new Rectangle(x + S(296), ry, w - S(420), rowH),
+            Gfx.Text(g, name, _f.Body, DashText.Text, new Rectangle(x + S(30), ry, nameW, rowH), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            Gfx.Text(g, HardwareService.ShortName(e.Hardware.Name), _f.Small, DashText.TextFaint, new Rectangle(x + S(36) + nameW, ry, Math.Max(0, w - S(46) - nameW - valueW), rowH),
                      TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
             Gfx.Text(g, value, _f.BodyBold, e.Sensor.Type == SensorType.Temperature ? Theme.TempColor(e.Sensor.Value) : DashText.Text,
-                     new Rectangle(x + w - S(130), ry, S(114), rowH), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                     new Rectangle(x + w - S(16) - valueW, ry, valueW, rowH), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
             var (hw, sensor, page) = (e.Hardware, e.Sensor, Vitals.PageFor(e.Hardware));
             AddHit(row, $"{name} {value}, open {HardwareService.ShortName(hw.Name)}", () => Navigate(page));
             var visible = Rectangle.Intersect(row, _viewport);
@@ -538,16 +606,16 @@ sealed class DashboardView : Control
 
     int DrawKeyValueCard(Graphics g, string title, List<(string Key, string Value, Color? Color)> rows, int x, int y, int w)
     {
-        int rowH = S(26);
-        var card = new Rectangle(x, y, w, S(44) + rows.Count * rowH + S(8));
+        int rowH = Fit(26, BodyLine), titleGrow = Grow(16, LabelLine), keyW = Fit(170, 125);
+        var card = new Rectangle(x, y, w, S(44) + titleGrow + rows.Count * rowH + S(8));
         if (card.Bottom < _viewport.Top || card.Top > _viewport.Bottom) return card.Bottom;
         Gfx.FillRounded(g, card, S(10), Theme.Surface);
-        Gfx.Text(g, title.ToUpperInvariant(), _f.Label, DashText.TextFaint, new Rectangle(x + S(16), y + S(14), w, S(16)));
-        int ry = y + S(40);
+        Gfx.Text(g, title.ToUpperInvariant(), _f.Label, DashText.TextFaint, new Rectangle(x + S(16), y + S(14), w, Fit(16, LabelLine)));
+        int ry = y + S(40) + titleGrow;
         foreach (var (k, v, color) in rows)
         {
-            Gfx.Text(g, k, _f.Body, DashText.TextDim, new Rectangle(x + S(16), ry, S(170), rowH), TextFormatFlags.VerticalCenter);
-            Gfx.Text(g, v, _f.Body, color ?? DashText.Text, new Rectangle(x + S(190), ry, w - S(206), rowH), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            Gfx.Text(g, k, _f.Body, DashText.TextDim, new Rectangle(x + S(16), ry, keyW, rowH), TextFormatFlags.VerticalCenter);
+            Gfx.Text(g, v, _f.Body, color ?? DashText.Text, new Rectangle(x + S(20) + keyW, ry, w - S(36) - keyW, rowH), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
             ry += rowH;
         }
         return card.Bottom;
@@ -564,23 +632,25 @@ sealed class DashboardView : Control
         Gfx.Sparkline(g, spark, v.History, v.HistoryMax, v.Accent, Math.Max(1.2f, S(1.5f)));
         g.Restore(state);
 
-        int px = r.Left + S(12), inner = r.Width - S(24);
-        using (var dot = new SolidBrush(v.Accent)) g.FillEllipse(dot, px, r.Top + S(15), S(7), S(7));
+        int px = r.Left + S(12), inner = r.Width - S(24), titleGrow = Grow(17, SmallLine);
+        using (var dot = new SolidBrush(v.Accent)) g.FillEllipse(dot, px, r.Top + S(15) + titleGrow / 2, S(7), S(7));
         var title = v.Title.ToUpperInvariant();
-        Gfx.Text(g, title, _f.Label, DashText.TextDim, new Rectangle(px + S(12), r.Top + S(11), inner, S(16)));
+        Gfx.Text(g, title, _f.Label, DashText.TextDim, new Rectangle(px + S(12), r.Top + S(11), inner - S(12), Fit(16, SmallLine)), TextFormatFlags.EndEllipsis);
         if (v.DeviceShort != null)
         {
             int tx = px + S(12) + Gfx.TextWidth(g, title, _f.Label) + S(6);
-            Gfx.Text(g, v.DeviceShort, _f.Small, DashText.TextFaint, new Rectangle(tx, r.Top + S(10), r.Right - S(10) - tx, S(17)), TextFormatFlags.EndEllipsis);
+            Gfx.Text(g, v.DeviceShort, _f.Small, DashText.TextFaint, new Rectangle(tx, r.Top + S(10), r.Right - S(10) - tx, Fit(17, SmallLine)), TextFormatFlags.EndEllipsis);
         }
 
         var primary = v.Primary ?? v.Line2 ?? "--";
-        var bigFont = Gfx.TextWidth(g, primary, _f.Big) <= inner - S(56) ? _f.Big : _f.Mid;
-        var valueRow = new Rectangle(px, r.Top + S(30), inner, S(38));
-        Gfx.Text(g, primary, bigFont, DashText.Text, valueRow, TextFormatFlags.VerticalCenter);
+        int temp = v.Line1Temp != null && v.Line1 != null ? Gfx.TextWidth(g, v.Line1, _f.Mid) + S(8) : 0;
+        var bigFont = Gfx.TextWidth(g, primary, _f.Big) <= inner - (DashText.ScalePercent > 100 ? temp : Math.Max(S(56), temp)) ? _f.Big
+            : Gfx.TextWidth(g, primary, _f.Mid) <= inner - temp ? _f.Mid : _f.BodyBold;
+        var valueRow = new Rectangle(px, r.Top + S(30) + titleGrow, inner, Fit(38, BigLine));
+        Gfx.Text(g, primary, bigFont, DashText.Text, valueRow with { Width = inner - temp }, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         if (v.Line1Temp != null && v.Line1 != null)
             Gfx.Text(g, v.Line1, _f.Mid, Theme.TempColor(v.Line1Temp), valueRow, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
-        Gfx.Text(g, v.TileSub ?? "", _f.Small, DashText.TextDim, new Rectangle(px, r.Bottom - S(25), inner, S(18)), TextFormatFlags.EndEllipsis);
+        Gfx.Text(g, v.TileSub ?? "", _f.Small, DashText.TextDim, new Rectangle(px, r.Bottom - S(25) - Grow(18, SmallLine), inner, Fit(18, SmallLine)), TextFormatFlags.EndEllipsis);
     }
 
     // ---- Device page ------------------------------------------------------------------------
@@ -591,14 +661,16 @@ sealed class DashboardView : Control
         int pillX = x;
         var title = page.View?.Device ?? page.Name;
         int titleW = Math.Min(Gfx.TextWidth(g, title, _f.Heading), w - S(200));
-        Gfx.Text(g, title, _f.Heading, DashText.Text, new Rectangle(x, y, titleW + S(4), S(30)), TextFormatFlags.EndEllipsis);
+        Gfx.Text(g, title, _f.Heading, DashText.Text, new Rectangle(x, y, titleW + S(4), Fit(30, HeadingLine)), TextFormatFlags.EndEllipsis);
+        int pillRow = S(26) + Grow(30, HeadingLine);
         pillX = x + titleW + S(12);
-        if (page.View?.Tag is { } tag) pillX = DrawPill(g, tag.ToUpperInvariant(), page.Accent, pillX, y + S(2), S(26), filled: true) + S(6);
-        if (page.Key.StartsWith("gpu:") && _snap!.Summary.Gpus.Count > 1 && page.Key == "gpu:" + _snap.Summary.Gpu?.Id)
-            DrawPill(g, "PRIMARY", Theme.Cpu, pillX, y + S(2), S(26), filled: false);
-        y += S(34);
-        Gfx.Text(g, page.HeaderSub ?? page.Name, _f.Sub, DashText.TextDim, new Rectangle(x, y, w, S(18)), TextFormatFlags.EndEllipsis);
-        y += S(30);
+        if (page.View?.Tag is { } tag) pillX = DrawPill(g, tag.ToUpperInvariant(), page.Accent, pillX, y + S(2), pillRow, filled: true) + S(6);
+        if (page.Key.StartsWith("gpu:") && _snap!.Summary.Gpus.Count > 1 && page.Key == "gpu:" + _snap.Summary.Gpu?.Id
+            && pillX + Gfx.TextWidth(g, "PRIMARY", _f.Label) + S(12) <= x + w)
+            DrawPill(g, "PRIMARY", Theme.Cpu, pillX, y + S(2), pillRow, filled: false);
+        y += S(34) + Grow(30, HeadingLine);
+        Gfx.Text(g, page.HeaderSub ?? page.Name, _f.Sub, DashText.TextDim, new Rectangle(x, y, w, Fit(18, SmallLine)), TextFormatFlags.EndEllipsis);
+        y += S(30) + Grow(18, SmallLine);
 
         if (page.MainSeries != null) y = DrawGraphCard(g, page, x, y, w) + S(14);
         if (page.View != null) y = DrawStatGrid(g, page, x, y, w) + S(14);
@@ -616,7 +688,7 @@ sealed class DashboardView : Control
 
         // Every sensor for this device.
         y += S(6);
-        Gfx.Text(g, "ALL SENSORS", _f.Label, DashText.TextFaint, new Rectangle(x + S(4), y, w, S(16)));
+        Gfx.Text(g, "ALL SENSORS", _f.Label, DashText.TextFaint, new Rectangle(x + S(4), y, w, Fit(16, LabelLine)));
         // Only offer the toggles where they change something, with how many sensors they affect.
         int right = x + w;
         // Advanced sensors that would actually appear: not hidden by the user, not the per-thread loads (drawn as bars).
@@ -626,7 +698,7 @@ sealed class DashboardView : Control
         {
             var toggle = _settings.ShowAdvancedSensors ? $"Hide advanced ({advancedCount})" : $"Show advanced ({advancedCount})";
             int tw = Gfx.TextWidth(g, toggle, _f.Small);
-            var tr = new Rectangle(right - tw - S(14), y - S(5), tw + S(14), S(24));
+            var tr = new Rectangle(right - tw - S(14), y - S(5), tw + S(14), Fit(24, SmallLine));
             if (Hovered(tr)) Gfx.FillRounded(g, tr, S(6), Theme.SurfaceHover);
             Gfx.Text(g, toggle, _f.Small, Theme.Cpu, tr, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             AddHit(tr, $"{(_settings.ShowAdvancedSensors ? "Hide" : "Show")} {advancedCount} advanced sensors", () =>
@@ -642,7 +714,7 @@ sealed class DashboardView : Control
         {
             var hiddenToggle = _settings.ShowHiddenSensors ? "Leave out hidden" : $"Show hidden ({hiddenCount})";
             int hw2 = Gfx.TextWidth(g, hiddenToggle, _f.Small);
-            var hr = new Rectangle(right - hw2 - S(14), y - S(5), hw2 + S(14), S(24));
+            var hr = new Rectangle(right - hw2 - S(14), y - S(5), hw2 + S(14), Fit(24, SmallLine));
             if (Hovered(hr)) Gfx.FillRounded(g, hr, S(6), Theme.SurfaceHover);
             Gfx.Text(g, hiddenToggle, _f.Small, Theme.Cpu, hr, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             AddHit(hr, _settings.ShowHiddenSensors ? "Leave out hidden sensors" : $"Show {hiddenCount} hidden sensors", () =>
@@ -652,17 +724,32 @@ sealed class DashboardView : Control
                 Invalidate();
             });
         }
-        y += S(24);
+        y += S(24) + Grow(24, SmallLine);
         foreach (var hw in page.Readings) y = DrawSection(g, hw, x, y, w) + S(8);
 
         var footer = $"Updated {_snap!.Time:HH:mm:ss}  ·  every {_settings.IntervalMs / 1000.0:0.#} s  ·  sensors by LibreHardwareMonitor";
-        Gfx.Text(g, footer, _f.Small, DashText.TextFaint, new Rectangle(x, y + S(6), w, S(20)), TextFormatFlags.HorizontalCenter);
-        return y + S(40);
+        Gfx.Text(g, footer, _f.Small, DashText.TextFaint, new Rectangle(x, y + S(6), w, Fit(20, SmallLine)), TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis);
+        return y + S(40) + Grow(20, SmallLine);
     }
 
     int DrawGraphCard(Graphics g, Page page, int x, int y, int w)
     {
-        var card = new Rectangle(x, y, w, S(236));
+        // The legend and the range chips share a row while there is room for both.
+        var ranges = Ranges.Where(r => r <= 86400 || LongHistoryProvider != null)
+            .Select(r => (Seconds: r, Label: r >= 86400 * 2 ? $"{r / 86400} d" : r >= 3600 ? $"{r / 3600} h" : $"{r / 60} min")).ToList();
+        int ChipText() => ranges.Sum(r => Gfx.TextWidth(g, r.Label, _f.Small));
+        int chipText = ChipText(), chipH = Fit(24, SmallLine), lineH = Fit(18, SmallLine);
+        if (DashText.ScalePercent > 100 && chipText + S(16) * ranges.Count + S(28) > w)
+        {
+            ranges = ranges.Select(r => (r.Seconds, r.Label.Replace(" min", "m").Replace(" ", ""))).ToList();
+            chipText = ChipText();
+        }
+        int chipPad = Math.Clamp((w - S(28) - chipText - S(6) * (ranges.Count - 1)) / ranges.Count, S(4), S(18));
+        int legendW = S(34) + Gfx.TextWidth(g, page.MainLabel, _f.Small) + (page.SecondLabel == null ? 0 : S(18) + Gfx.TextWidth(g, page.SecondLabel, _f.Small));
+        bool twoRows = S(16) + legendW + chipText + (chipPad + S(6)) * ranges.Count + S(14) > w && DashText.ScalePercent > 100;
+        int chipTop = y + S(10) + (twoRows ? lineH + S(8) : 0);
+        int headGrow = chipTop - (y + S(10)) + chipH - S(24) + (lineH - S(18)) / 2;
+        var card = new Rectangle(x, y, w, S(236) + headGrow + lineH - S(18));
         if (card.Bottom < _viewport.Top || card.Top > _viewport.Bottom) return card.Bottom;
         Gfx.FillRounded(g, card, S(10), Theme.Surface);
 
@@ -697,15 +784,12 @@ sealed class DashboardView : Control
 
         // Range chips.
         int cx = x + w - S(14);
-        for (int i = Ranges.Length - 1; i >= 0; i--)
+        foreach (var (secs, label) in ranges.AsEnumerable().Reverse())
         {
-            int secs = Ranges[i];
-            if (secs > 86400 && LongHistoryProvider == null) continue;
-            var label = secs >= 86400 * 2 ? $"{secs / 86400} d" : secs >= 3600 ? $"{secs / 3600} h" : $"{secs / 60} min";
-            int cw = Gfx.TextWidth(g, label, _f.Small) + S(18);
-            var chip = new Rectangle(cx - cw, y + S(10), cw, S(24));
+            int cw = Gfx.TextWidth(g, label, _f.Small) + chipPad;
+            var chip = new Rectangle(cx - cw, chipTop, cw, chipH);
             bool on = seconds == secs;
-            Gfx.FillRounded(g, chip, S(12), on ? Theme.WithAlpha(page.Accent, 60) : Hovered(chip) ? Theme.SurfaceHover : Theme.Bg);
+            Gfx.FillRounded(g, chip, chipH / 2, on ? Theme.WithAlpha(page.Accent, 60) : Hovered(chip) ? Theme.SurfaceHover : Theme.Bg);
             Gfx.Text(g, label, _f.Small, on ? DashText.Text : DashText.TextDim, chip, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             AddHit(chip, $"Graph range {label}{(on ? ", selected" : "")}", () =>
             {
@@ -722,8 +806,8 @@ sealed class DashboardView : Control
         float mainMax = page.MainMax ?? NiceMax(main.Concat(mainMax2).Concat(page.SecondIsTemp ? Array.Empty<float>() : second ?? Array.Empty<float>()));
         // Room for the axis labels: speeds are longer than percentages, and some fonts are wide.
         int axisW = Math.Max(S(52), Enumerable.Range(0, 5).Max(i => Gfx.TextWidth(g, page.MainFormat(mainMax * i / 4), _f.Small)) + S(6));
-        int left = S(tempAxis ? 52 : 16);
-        var plot = new Rectangle(x + left, y + S(46), w - left - axisW - S(6), S(160));
+        int tempW = Fit(44, 32), left = tempAxis ? S(8) + tempW : S(16);
+        var plot = new Rectangle(x + left, y + S(46) + headGrow, w - left - axisW - S(6), S(160));
         _plot = plot;
 
         float tempMax = tempAxis ? Math.Max(100, (float)Math.Ceiling(MaxOf(second!) / 10) * 10) : 0;
@@ -736,20 +820,20 @@ sealed class DashboardView : Control
                 int gy = plot.Bottom - plot.Height * i / 4;
                 g.DrawLine(grid, plot.Left, gy, plot.Right, gy);
                 Gfx.Text(g, page.MainFormat(mainMax * i / 4), _f.Small, DashText.TextFaint,
-                         new Rectangle(plot.Right + S(6), gy - S(9), axisW, S(18)), TextFormatFlags.VerticalCenter);
+                         new Rectangle(plot.Right + S(6), gy - lineH / 2, axisW, lineH), TextFormatFlags.VerticalCenter);
                 if (tempAxis)
                     Gfx.Text(g, Fmt.Temp(tempMax * i / 4), _f.Small, Theme.WithAlpha(TempLine, 200),
-                             new Rectangle(x + S(4), gy - S(9), S(44), S(18)), TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
+                             new Rectangle(x + S(4), gy - lineH / 2, tempW, lineH), TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
             }
         }
-        Gfx.Text(g, $"{FormatRange(seconds)} ago", _f.Small, DashText.TextFaint, new Rectangle(plot.Left, plot.Bottom + S(4), S(120), S(18)));
-        Gfx.Text(g, "now", _f.Small, DashText.TextFaint, new Rectangle(plot.Right - S(60), plot.Bottom + S(4), S(60), S(18)), TextFormatFlags.Right);
+        Gfx.Text(g, $"{FormatRange(seconds)} ago", _f.Small, DashText.TextFaint, new Rectangle(plot.Left, plot.Bottom + S(4), Fit(120, 80), lineH));
+        Gfx.Text(g, "now", _f.Small, DashText.TextFaint, new Rectangle(plot.Right - S(60), plot.Bottom + S(4), S(60), lineH), TextFormatFlags.Right);
         string? empty = savedTier
             ? saved == null ? "Reading saved history…"
               : main.All(float.IsNaN) ? $"Saved history builds up while PC Vitals runs (kept for {_settings.HistoryRetentionDays} days)." : null
             : minuteTier && main.Length < 2 ? "One-minute averages build up while PC Vitals runs (up to 24 hours)." : null;
         if (empty != null)
-            Gfx.Text(g, empty, _f.Small, DashText.TextDim, plot, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            Gfx.Text(g, empty, _f.Small, DashText.TextDim, plot, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
 
         var state = g.Save();
         g.SetClip(Rectangle.Inflate(plot, 0, 2), CombineMode.Intersect);
@@ -788,12 +872,12 @@ sealed class DashboardView : Control
                         lines.Add(($"{page.SecondLabel}: {(page.SecondIsTemp ? Fmt.Temp(second[sIdx]) : page.MainFormat(second[sIdx]))}",
                                    page.SecondIsTemp ? TempLine : Theme.Ram));
                 }
-                int bw = lines.Max(l => Gfx.TextWidth(g, l.Item1, _f.Small)) + S(20), bh = lines.Count * S(18) + S(12);
+                int bw = lines.Max(l => Gfx.TextWidth(g, l.Item1, _f.Small)) + S(20), bh = lines.Count * lineH + S(12);
                 int bx = px + S(12) + bw > plot.Right ? (int)px - bw - S(12) : (int)px + S(12);
                 var box = new Rectangle(bx, plot.Top + S(6), bw, bh);
                 Gfx.FillRounded(g, box, S(6), Theme.Tooltip);
                 for (int i = 0; i < lines.Count; i++)
-                    Gfx.Text(g, lines[i].Item1, _f.Small, lines[i].Item2, new Rectangle(box.Left + S(10), box.Top + S(6) + i * S(18), bw, S(18)));
+                    Gfx.Text(g, lines[i].Item1, _f.Small, lines[i].Item2, new Rectangle(box.Left + S(10), box.Top + S(6) + i * lineH, bw, lineH));
             }
         }
         return card.Bottom;
@@ -801,8 +885,8 @@ sealed class DashboardView : Control
 
     int DrawLegend(Graphics g, string label, Color color, int x, int y)
     {
-        using (var b = new SolidBrush(color)) g.FillRectangle(b, x, y + S(8), S(12), S(3));
-        Gfx.Text(g, label, _f.Small, DashText.TextDim, new Rectangle(x + S(18), y, S(200), S(18)));
+        using (var b = new SolidBrush(color)) g.FillRectangle(b, x, y + S(8) + Grow(18, SmallLine) / 2, S(12), S(3));
+        Gfx.Text(g, label, _f.Small, DashText.TextDim, new Rectangle(x + S(18), y, Fit(200, 200), Fit(18, SmallLine)));
         return x + S(18) + Gfx.TextWidth(g, label, _f.Small);
     }
 
@@ -914,18 +998,18 @@ sealed class DashboardView : Control
         }
         if (rows.Count == 0) return y;
 
-        int cols = w > S(600) ? 4 : 3, gap = S(8);
-        int tileW = (w - gap * (cols - 1)) / cols, tileH = S(60);
+        int cols = w > Fit(600, 480) ? 4 : w > Fit(0, 330) ? 3 : 2, gap = S(8);
+        int tileW = (w - gap * (cols - 1)) / cols, labelGrow = Grow(17, SmallLine), tileH = S(60) + labelGrow + Grow(24, MidLine);
         for (int i = 0; i < rows.Count; i++)
         {
             var r = new Rectangle(x + (i % cols) * (tileW + gap), y + (i / cols) * (tileH + gap), tileW, tileH);
             if (r.Bottom < _viewport.Top || r.Top > _viewport.Bottom) continue;
             Gfx.FillRounded(g, r, S(8), Theme.Surface);
-            Gfx.Text(g, rows[i].Label, _f.Small, DashText.TextDim, new Rectangle(r.Left + S(12), r.Top + S(9), r.Width - S(20), S(17)), TextFormatFlags.EndEllipsis);
+            Gfx.Text(g, rows[i].Label, _f.Small, DashText.TextDim, new Rectangle(r.Left + S(12), r.Top + S(9), r.Width - S(20), Fit(17, SmallLine)), TextFormatFlags.EndEllipsis);
             // The largest that fits; long values in a wide font go down to the small one.
             var value = rows[i].Value;
             var font = new[] { _f.Mid, _f.BodyBold }.FirstOrDefault(f => Gfx.TextWidth(g, value, f) <= r.Width - S(22)) ?? _f.Small;
-            Gfx.Text(g, rows[i].Value, font, rows[i].Color ?? DashText.Text, new Rectangle(r.Left + S(12), r.Top + S(28), r.Width - S(20), S(24)),
+            Gfx.Text(g, rows[i].Value, font, rows[i].Color ?? DashText.Text, new Rectangle(r.Left + S(12), r.Top + S(28) + labelGrow, r.Width - S(20), Fit(24, MidLine)),
                      TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
         }
         int lines = (rows.Count + cols - 1) / cols;
@@ -937,13 +1021,13 @@ sealed class DashboardView : Control
     {
         var notes = health.Notes.Count > 0 ? health.Notes
             : new[] { "No warning signs in the drive's SMART data." };
-        int lineH = S(22);
-        var card = new Rectangle(x, y, w, S(48) + notes.Count * lineH + S(10));
+        int lineH = Fit(22, BodyLine), titleGrow = Grow(16, LabelLine);
+        var card = new Rectangle(x, y, w, S(48) + titleGrow + notes.Count * lineH + S(10));
         if (card.Bottom < _viewport.Top || card.Top > _viewport.Bottom) return card.Bottom;
         Gfx.FillRounded(g, card, S(10), Theme.Surface);
-        Gfx.Text(g, "DRIVE HEALTH", _f.Label, DashText.TextFaint, new Rectangle(x + S(16), y + S(14), w, S(16)));
-        DrawPill(g, health.Word.ToUpperInvariant(), Vitals.HealthColor(health.Level), x + S(16) + Gfx.TextWidth(g, "DRIVE HEALTH", _f.Label) + S(10), y + S(13), S(18), filled: true);
-        int ly = y + S(42);
+        Gfx.Text(g, "DRIVE HEALTH", _f.Label, DashText.TextFaint, new Rectangle(x + S(16), y + S(14), w, Fit(16, LabelLine)));
+        DrawPill(g, health.Word.ToUpperInvariant(), Vitals.HealthColor(health.Level), x + S(16) + Gfx.TextWidth(g, "DRIVE HEALTH", _f.Label) + S(10), y + S(13), S(18) + titleGrow, filled: true);
+        int ly = y + S(42) + titleGrow;
         foreach (var note in notes)
         {
             Gfx.Text(g, "•  " + note, _f.Body, DashText.TextDim, new Rectangle(x + S(16), ly, w - S(32), lineH), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
@@ -954,11 +1038,12 @@ sealed class DashboardView : Control
 
     int DrawThreadBars(Graphics g, List<SensorReading> threads, Color color, int x, int y, int w)
     {
-        var card = new Rectangle(x, y, w, S(118));
+        int titleGrow = Grow(16, LabelLine);
+        var card = new Rectangle(x, y, w, S(118) + titleGrow + Grow(18, SmallLine));
         if (card.Bottom < _viewport.Top || card.Top > _viewport.Bottom) return card.Bottom;
         Gfx.FillRounded(g, card, S(10), Theme.Surface);
-        Gfx.Text(g, $"PER-THREAD USAGE  ·  {threads.Count} THREADS", _f.Label, DashText.TextFaint, new Rectangle(x + S(16), y + S(14), w, S(16)));
-        var area = new Rectangle(x + S(16), y + S(40), w - S(32), S(52));
+        Gfx.Text(g, $"PER-THREAD USAGE  ·  {threads.Count} THREADS", _f.Label, DashText.TextFaint, new Rectangle(x + S(16), y + S(14), w, Fit(16, LabelLine)));
+        var area = new Rectangle(x + S(16), y + S(40) + titleGrow, w - S(32), S(52));
         int barGap = S(4);
         float barW = (area.Width - barGap * (threads.Count - 1)) / (float)threads.Count;
         using var fill = new SolidBrush(color);
@@ -977,7 +1062,7 @@ sealed class DashboardView : Control
             }
             if (Hovered(track))
                 Gfx.Text(g, $"Thread {i + 1}: {threads[i].Value:0}%", _f.Small, DashText.Text,
-                         new Rectangle(x + S(16), area.Bottom + S(4), w, S(18)));
+                         new Rectangle(x + S(16), area.Bottom + S(4), w, Fit(18, SmallLine)));
         }
         return card.Bottom;
     }
@@ -991,23 +1076,26 @@ sealed class DashboardView : Control
             _ => _procs.TopByCpu(count),
         }).ToList();
         bool showGpu = _procs.HasGpu;
-        int rowH = S(26);
-        var card = new Rectangle(x, y, w, S(70) + Math.Max(1, list.Count) * rowH);
+        int rowH = Fit(26, BodyLine), labelH = Fit(16, LabelLine), labelGrow = Grow(16, LabelLine);
+        var card = new Rectangle(x, y, w, S(70) + labelGrow * 2 + Math.Max(1, list.Count) * rowH);
         if (card.Bottom < _viewport.Top || card.Top > _viewport.Bottom) return card.Bottom;
         Gfx.FillRounded(g, card, S(10), Theme.Surface);
         var title = sort switch { ProcessSort.Memory => "TOP PROCESSES BY MEMORY", ProcessSort.Gpu => "TOP PROCESSES BY GPU", _ => "TOP PROCESSES BY CPU" };
-        Gfx.Text(g, title, _f.Label, DashText.TextFaint, new Rectangle(x + S(16), y + S(14), w, S(16)));
+        Gfx.Text(g, title, _f.Label, DashText.TextFaint, new Rectangle(x + S(16), y + S(14), w, labelH));
 
         // Columns, right to left: memory, CPU, GPU (when per-process GPU data is available).
-        int memRight = x + w - S(16), cpuRight = memRight - S(110), gpuRight = cpuRight - S(90);
-        int nameRight = (showGpu ? gpuRight : cpuRight) - S(90);
-        int hy = y + S(38);
-        Gfx.Text(g, "NAME", _f.Label, DashText.TextFaint, new Rectangle(x + S(16), hy, S(200), S(16)));
-        if (showGpu) Gfx.Text(g, "GPU", _f.Label, DashText.TextFaint, new Rectangle(gpuRight - S(80), hy, S(80), S(16)), TextFormatFlags.Right);
-        Gfx.Text(g, "CPU", _f.Label, DashText.TextFaint, new Rectangle(cpuRight - S(80), hy, S(80), S(16)), TextFormatFlags.Right);
-        Gfx.Text(g, "MEMORY", _f.Label, DashText.TextFaint, new Rectangle(memRight - S(100), hy, S(100), S(16)), TextFormatFlags.Right);
+        int memRight = x + w - S(16), cpuRight = memRight - Fit(110, 74), gpuRight = cpuRight - Fit(90, 58);
+        int memW = Fit(100, 68), pctW = Fit(80, 52), pctCol = Fit(90, 58);
+        // Large text in a narrow window: the names matter more than a column this list isn't sorted by.
+        if (sort != ProcessSort.Gpu && gpuRight - pctCol - x - S(16) < Fit(0, 90)) showGpu = false;
+        int nameRight = (showGpu ? gpuRight : cpuRight) - pctCol;
+        int hy = y + S(38) + labelGrow;
+        Gfx.Text(g, "NAME", _f.Label, DashText.TextFaint, new Rectangle(x + S(16), hy, Fit(200, 60), labelH));
+        if (showGpu) Gfx.Text(g, "GPU", _f.Label, DashText.TextFaint, new Rectangle(gpuRight - pctW, hy, pctW, labelH), TextFormatFlags.Right);
+        Gfx.Text(g, "CPU", _f.Label, DashText.TextFaint, new Rectangle(cpuRight - pctW, hy, pctW, labelH), TextFormatFlags.Right);
+        Gfx.Text(g, "MEMORY", _f.Label, DashText.TextFaint, new Rectangle(memRight - memW, hy, memW, labelH), TextFormatFlags.Right);
 
-        int ry = y + S(58);
+        int ry = y + S(58) + labelGrow * 2;
         if (list.Count == 0)
             Gfx.Text(g, "Collecting…", _f.Body, DashText.TextDim, new Rectangle(x + S(16), ry, w, rowH), TextFormatFlags.VerticalCenter);
         float maxCpu = Math.Max(1, list.Max(p => (float?)p.CpuPercent) ?? 1);
@@ -1029,11 +1117,11 @@ sealed class DashboardView : Control
             Gfx.Text(g, name, _f.Body, DashText.Text, new Rectangle(x + S(16), ry, nameRight - x - S(16), rowH), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
             if (showGpu)
                 Gfx.Text(g, $"{p.GpuPercent:0.0}%", _f.BodyBold, p.GpuPercent >= 10 ? Theme.Warn : DashText.Text,
-                         new Rectangle(gpuRight - S(80), ry, S(80), rowH), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                         new Rectangle(gpuRight - pctW, ry, pctW, rowH), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
             Gfx.Text(g, $"{p.CpuPercent:0.0}%", _f.BodyBold, p.CpuPercent >= 10 ? Theme.Warn : DashText.Text,
-                     new Rectangle(cpuRight - S(80), ry, S(80), rowH), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                     new Rectangle(cpuRight - pctW, ry, pctW, rowH), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
             Gfx.Text(g, FormatBytes(p.PrivateBytes), _f.BodyBold, DashText.Text,
-                     new Rectangle(memRight - S(100), ry, S(100), rowH), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                     new Rectangle(memRight - memW, ry, memW, rowH), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
             ry += rowH;
         }
         return card.Bottom;
@@ -1071,7 +1159,7 @@ sealed class DashboardView : Control
             .OrderBy(gr => Array.IndexOf(GroupOrder, gr.Key) is var i && i >= 0 ? i : GroupOrder.Length)
             .ToList();
 
-        int headH = S(42), groupH = S(26), rowH = S(22);
+        int headH = Fit(42, BodyLine), labelH = Fit(16, LabelLine), groupH = S(26) + Grow(16, LabelLine), rowH = Fit(22, BodyLine);
         int bodyH = collapsed ? 0 : groups.Sum(gr => groupH + gr.Count() * rowH) + S(8);
         var card = new Rectangle(x, y, w, headH + bodyH);
         if (card.Bottom < _viewport.Top || card.Top > _viewport.Bottom) return card.Bottom;
@@ -1096,17 +1184,21 @@ sealed class DashboardView : Control
 
         DrawChevron(g, new Point(x + S(16), y + headH / 2), collapsed);
         int bx = DrawPill(g, Theme.Badge(hw.Type), color, x + S(28), y, headH, filled: true) + S(8);
-        Gfx.Text(g, gpu?.ShortName ?? hw.Name, _f.Body, DashText.Text, new Rectangle(bx, y, x + w - S(120) - bx, headH),
+        Gfx.Text(g, gpu?.ShortName ?? hw.Name, _f.Body, DashText.Text, new Rectangle(bx, y, x + w - Fit(120, 95) - bx, headH),
                  TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         Gfx.Text(g, $"{sensors.Count} sensors", _f.Small, DashText.TextFaint, new Rectangle(x, y, w - S(16), headH),
                  TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
         if (collapsed) return card.Bottom;
 
         // Columns: name | min | avg | max | now
-        int valueRight = x + w - S(14), valueW = S(96);
-        int maxRight = valueRight - valueW - S(6), colW = Math.Max(S(62), Gfx.TextWidth(g, "999.9 KB/s", _f.Small) + S(6));
-        int avgRight = maxRight - colW, minRight = avgRight - colW;
-        int nameX = x + S(16), nameW = minRight - colW - S(8) - nameX;
+        int valueRight = x + w - S(14), valueW = Fit(96, 72);
+        int maxRight = valueRight - valueW - S(6), colW = Math.Max(S(62), Gfx.TextWidth(g, "999.9 MB/s", _f.Small) + S(DashText.ScalePercent > 100 ? 12 : 8));
+        int nameX = x + S(16);
+        // Large text in a narrow window: leave out the average, then min and max, before the names become unreadable.
+        int room = maxRight - S(8) - nameX - Fit(0, 100);
+        bool showRange = DashText.ScalePercent <= 100 || room >= colW * 2, showAvg = DashText.ScalePercent <= 100 || room >= colW * 3;
+        int avgRight = maxRight - colW, minRight = showAvg ? avgRight - colW : avgRight;
+        int nameW = (showRange ? minRight - colW : maxRight) - S(8) - nameX;
 
         int ry = y + headH;
         using (var sep = new Pen(Theme.Border)) g.DrawLine(sep, x + S(12), ry, x + w - S(12), ry);
@@ -1116,10 +1208,10 @@ sealed class DashboardView : Control
         {
             if (ry + groupH >= _viewport.Top && ry <= _viewport.Bottom)
             {
-                Gfx.Text(g, GroupName(group.Key).ToUpperInvariant(), _f.Label, DashText.TextFaint, new Rectangle(nameX, ry + S(8), nameW, S(16)));
-                Gfx.Text(g, "MIN", _f.Label, DashText.TextFaint, new Rectangle(minRight - colW, ry + S(8), colW, S(16)), TextFormatFlags.Right);
-                Gfx.Text(g, "AVG", _f.Label, DashText.TextFaint, new Rectangle(avgRight - colW, ry + S(8), colW, S(16)), TextFormatFlags.Right);
-                Gfx.Text(g, "MAX", _f.Label, DashText.TextFaint, new Rectangle(maxRight - colW, ry + S(8), colW, S(16)), TextFormatFlags.Right);
+                Gfx.Text(g, GroupName(group.Key).ToUpperInvariant(), _f.Label, DashText.TextFaint, new Rectangle(nameX, ry + S(8), nameW, labelH));
+                if (showRange) Gfx.Text(g, "MIN", _f.Label, DashText.TextFaint, new Rectangle(minRight - colW, ry + S(8), colW, labelH), TextFormatFlags.Right);
+                if (showAvg) Gfx.Text(g, "AVG", _f.Label, DashText.TextFaint, new Rectangle(avgRight - colW, ry + S(8), colW, labelH), TextFormatFlags.Right);
+                if (showRange) Gfx.Text(g, "MAX", _f.Label, DashText.TextFaint, new Rectangle(maxRight - colW, ry + S(8), colW, labelH), TextFormatFlags.Right);
             }
             ry += groupH;
 
@@ -1140,17 +1232,17 @@ sealed class DashboardView : Control
                     int nx = nameX;
                     if (favorite)
                     {
-                        Gfx.Text(g, "★", _f.Small, Theme.Warn, new Rectangle(nx, ry, S(14), rowH), TextFormatFlags.VerticalCenter);
-                        nx += S(16);
+                        Gfx.Text(g, "★", _f.Small, Theme.Warn, new Rectangle(nx, ry, Fit(14, 13), rowH), TextFormatFlags.VerticalCenter);
+                        nx += Fit(16, 15);
                     }
                     var notes = (_settings.IsPinned(sensor.Id) ? "  · on taskbar" : "") + (hidden ? "  · hidden" : "");
                     Gfx.Text(g, name + notes, _f.Body, hidden ? DashText.TextFaint : DashText.TextDim,
                              new Rectangle(nx, ry, nameW - (nx - nameX), rowH), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-                    Gfx.Text(g, Fmt.Compact(sensor.Type, sensor.Min), _f.Small, DashText.TextFaint,
+                    if (showRange) Gfx.Text(g, Fmt.Compact(sensor.Type, sensor.Min), _f.Small, DashText.TextFaint,
                              new Rectangle(minRight - colW, ry, colW, rowH), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
-                    Gfx.Text(g, Fmt.Compact(sensor.Type, sensor.Avg), _f.Small, DashText.TextFaint,
+                    if (showAvg) Gfx.Text(g, Fmt.Compact(sensor.Type, sensor.Avg), _f.Small, DashText.TextFaint,
                              new Rectangle(avgRight - colW, ry, colW, rowH), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
-                    Gfx.Text(g, Fmt.Compact(sensor.Type, sensor.Max), _f.Small, DashText.TextFaint,
+                    if (showRange) Gfx.Text(g, Fmt.Compact(sensor.Type, sensor.Max), _f.Small, DashText.TextFaint,
                              new Rectangle(maxRight - colW, ry, colW, rowH), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
                     Gfx.Text(g, Fmt.Sensor(sensor.Type, sensor.Value), _f.BodyBold, valueColor,
                              new Rectangle(valueRight - valueW, ry, valueW, rowH), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
@@ -1169,14 +1261,15 @@ sealed class DashboardView : Control
     int DrawPill(Graphics g, string text, Color color, int x, int y, int rowH, bool filled)
     {
         int w = Gfx.TextWidth(g, text, _f.Label) + S(12);
-        var r = new Rectangle(x, y + (rowH - S(18)) / 2, w, S(18));
+        int h = Fit(18, LabelLine);
+        var r = new Rectangle(x, y + (rowH - h) / 2, w, h);
         if (filled)
         {
-            Gfx.FillRounded(g, r, S(9), Theme.WithAlpha(color, 38));
+            Gfx.FillRounded(g, r, h / 2, Theme.WithAlpha(color, 38));
         }
         else
         {
-            using var path = Gfx.RoundedPath(Rectangle.Inflate(r, -1, -1), S(8));
+            using var path = Gfx.RoundedPath(Rectangle.Inflate(r, -1, -1), h / 2 - 1);
             using var pen = new Pen(Theme.WithAlpha(color, 120));
             g.DrawPath(pen, path);
         }

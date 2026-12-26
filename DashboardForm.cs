@@ -8,7 +8,7 @@ namespace PCVitals;
 /// button, Alt+Tab) that remembers its size and position. Closing it hides it; PC Vitals keeps
 /// running in the tray.
 /// </summary>
-sealed class DashboardForm : Form
+sealed class DashboardForm : TitleBarForm
 {
     readonly DashboardView _view;
     readonly AppSettings _settings;
@@ -41,20 +41,18 @@ sealed class DashboardForm : Form
         _view.ResetMinMaxRequested += id => ResetMinMaxRequested?.Invoke(id);
         _view.AddAlertRequested += key => AddAlertRequested?.Invoke(key);
         _view.AddToPanelRequested += key => AddToPanelRequested?.Invoke(key);
+        _view.TitleBar = new TitleBarState();
+        _view.WindowButtonPressed += Press;
         Controls.Add(_view);
     }
+
+    protected override ITitleBar Bar => _view;
 
     /// <summary>True while the dashboard is on screen (shown and not minimised).</summary>
     public bool OnScreen => Visible && WindowState != FormWindowState.Minimized;
 
     /// <summary>True when the dashboard is the window the user is working in.</summary>
     public bool IsForeground => OnScreen && GetForegroundWindow() == Handle;
-
-    protected override void OnHandleCreated(EventArgs e)
-    {
-        base.OnHandleCreated(e);
-        Native.ApplyRoundedDarkFrame(Handle);
-    }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
@@ -102,10 +100,13 @@ sealed class DashboardForm : Form
         set => _view.LongHistoryProvider = value;
     }
 
-    /// <summary>Repaints with data that arrived in the background (e.g. saved history).</summary>
     /// <summary>The window was closed or minimised: stop what only it needs.</summary>
     public void Rest() => _view.Rest();
 
+    /// <summary>Before the first reading: names what it is waiting for.</summary>
+    public void ShowWaitingFor(string stage) => _view.WaitingFor = stage;
+
+    /// <summary>Repaints with data that arrived in the background (e.g. saved history).</summary>
     public void RefreshView() => _view.Invalidate();
 
     /// <summary>Re-reads theme colours and text settings after they changed.</summary>
@@ -156,7 +157,7 @@ sealed class DashboardForm : Form
         {
             // First run: a comfortable size, centred on the display the user opened it from.
             var wa = Screen.FromPoint(anchor).WorkingArea;
-            float scale = DashText.Dpi((int)MonitorDpi(anchor)) / 96f;
+            float scale = MonitorDpi(anchor) / 96f;
             int w = Math.Min(wa.Width - 40, (int)(1100 * scale)), h = Math.Min(wa.Height - 40, (int)(800 * scale));
             Bounds = new Rectangle(wa.Left + (wa.Width - w) / 2, wa.Top + (wa.Height - h) / 2, w, h);
         }
@@ -185,10 +186,10 @@ sealed class DashboardForm : Form
         return v[2] > 100 && v[3] > 100 ? new Rectangle(v[0], v[1], v[2], v[3]) : null;
     }
 
-    /// <summary>Room for the layout at the chosen text size, but never more than the display has.</summary>
+    /// <summary>Room for the layout, but never more than the display has.</summary>
     static Size MinimumFor(int dpi, Screen screen)
     {
-        float scale = DashText.Dpi(dpi) / 96f;
+        float scale = dpi / 96f;
         return new Size(Math.Min((int)(720 * scale), screen.WorkingArea.Width), Math.Min((int)(480 * scale), screen.WorkingArea.Height));
     }
 

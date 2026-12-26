@@ -244,17 +244,19 @@ public class DashTextTests : IDisposable
             Theme.Apply(mode);
             DashText.Apply(new AppSettings());
             Assert.Equal((Theme.Text, Theme.TextDim, Theme.TextFaint), (DashText.Text, DashText.TextDim, DashText.TextFaint));
-            Assert.Equal(96, DashText.Dpi(96));
         }
         Assert.Same(UiFonts.For(96), DashText.Fonts(96));
     }
 
     [Fact]
-    public void Size_scales_the_layout_and_is_kept_in_range()
+    public void Size_changes_the_text_and_not_the_layout()
     {
         DashText.Apply(new AppSettings { DashboardTextScale = 150 });
-        Assert.Equal(144, DashText.Dpi(96));
         Assert.Same(UiFonts.For(144), DashText.Fonts(96));
+        // A 26 px row keeps its height until its text has outgrown it.
+        Assert.Equal((26, 27, 54), (DashText.Fit(26, 17, 96), DashText.Fit(26, 18, 96), DashText.Fit(26, 18, 192)));
+        DashText.Apply(new AppSettings { DashboardTextScale = 90 });
+        Assert.Equal(26, DashText.Fit(26, 18, 96));
         DashText.Apply(new AppSettings { DashboardTextScale = 5000 });
         Assert.Equal(200, DashText.ScalePercent);
         DashText.Apply(new AppSettings { DashboardTextScale = 0 });
@@ -301,11 +303,11 @@ public class DashTextTests : IDisposable
     }
 
     [Theory]
-    [InlineData(96, 96, 600, 1000, 96)]    // normal size
-    [InlineData(96, 144, 600, 1000, 144)]  // larger, fits
-    [InlineData(96, 192, 600, 1000, 160)]  // larger, reduced to fit
-    [InlineData(96, 192, 1200, 1000, 96)]  // never below normal
-    [InlineData(96, 86, 600, 1000, 86)]    // smaller by choice
-    public void Hover_cards_stay_on_the_screen(int normal, int wanted, int height, int available, int expected) =>
-        Assert.Equal(expected, HoverCard.FitDpi(normal, wanted, height, available));
+    [InlineData(100, 600, 1000, 100)]  // normal size
+    [InlineData(150, 600, 1000, 150)]  // larger, fits
+    [InlineData(200, 600, 1000, 165)]  // larger, reduced to fit
+    [InlineData(200, 1200, 1000, 100)] // never below normal
+    [InlineData(90, 1200, 1000, 90)]   // smaller by choice
+    public void Hover_cards_stay_on_the_screen(int wanted, int height, int available, int expected) =>
+        Assert.Equal(expected, HoverCard.FitPercent(wanted, available, percent => height * percent / 100));
 }

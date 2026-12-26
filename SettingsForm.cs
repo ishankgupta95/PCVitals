@@ -36,11 +36,13 @@ interface ISettingsHost
 /// Settings window: sidebar navigation, a page of cards per
 /// topic, toggle switches, and live previews. Every change applies immediately.
 /// </summary>
-sealed class SettingsForm : Form
+sealed class SettingsForm : TitleBarForm
 {
     readonly ISettingsHost _host;
     readonly AppSettings _s;
     readonly NavList _nav = new();
+    readonly TitleStrip? _bar;
+    protected override ITitleBar? Bar => _bar;
     readonly Panel _content = new() { Dock = DockStyle.Fill };
     readonly Dictionary<string, FlowLayoutPanel> _pages = new();
     readonly List<Control> _live = new();
@@ -61,7 +63,7 @@ sealed class SettingsForm : Form
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         Text = "PC Vitals settings";
-        Font = new Font("Segoe UI", 9.75f);
+        Font = DashText.Points(BodyPoints);
         BackColor = Theme.Bg;
         ForeColor = Theme.Text;
         StartPosition = FormStartPosition.CenterScreen;
@@ -76,6 +78,9 @@ sealed class SettingsForm : Form
         _content.BackColor = Theme.Bg;
         Controls.Add(_content);
         Controls.Add(_nav);
+        _bar = new TitleStrip("PC Vitals settings", _nav);
+        _bar.Pressed += Press;
+        Controls.Add(_bar); // last, so it is placed first: across the whole top
 
         AddPage("taskbar", "Taskbar", "", BuildTaskbar);
         AddPage("panel", "Desktop panel", "", BuildPanel);
@@ -183,6 +188,7 @@ sealed class SettingsForm : Form
             _results.Controls.Add(new Card(hit.Card.Title, desc, go, ""));
         }
         _results.ResumeLayout();
+        FitText(_results);
 
         foreach (var p in _pages.Values) p.Visible = false;
         _nav.ClearSelection();
@@ -212,7 +218,7 @@ sealed class SettingsForm : Form
         {
             switch (c)
             {
-                case Label label when label.Font.Size is > 10 and < 13:
+                case Label { Name: SectionName } label:
                     section = label.Text; // a Section() heading
                     break;
                 case Card card:
@@ -269,7 +275,6 @@ sealed class SettingsForm : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        Native.ApplyRoundedDarkFrame(Handle);
         foreach (var p in _pages.Values) ApplyScrollbarTheme(p);
         ApplyScrollbarTheme(_results);
     }
@@ -329,6 +334,68 @@ sealed class SettingsForm : Form
         if (_usage is { Visible: true }) _usage.Text = SelfUsage();
     }
 
+    // ---- Text size --------------------------------------------------------------------------
+    // Standard labels and fields take the window's font; the drawn controls size themselves (ITextSized).
+
+    const float BodyPoints = 9.75f, SectionPoints = 10.5f, TitlePoints = 20f;
+    const string SectionName = "section", TitleName = "title";
+    (int Percent, string? Font) _textStyle = (DashText.ScalePercent, DashText.Font);
+
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+        FitText(this);
+        Stretch(_pages[CurrentPage]);
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        BeginInvoke(() => FitText(this));
+    }
+
+    /// <summary>Sizes the drawn controls in <paramref name="parent"/> for the text size (also after adding some).</summary>
+    void FitText(Control parent)
+    {
+        if (!IsHandleCreated) return; // not at its final scale yet: OnLoad does it
+        foreach (Control c in parent.Controls)
+        {
+            FitText(c); // first what is inside: a card's height depends on it
+            (c as ITextSized)?.FitText();
+        }
+    }
+
+    /// <summary>The text size or font was changed: applies it here too, keeping the setting where it is on screen.</summary>
+    void ApplyTextStyle()
+    {
+        if (IsDisposed || _textStyle == (DashText.ScalePercent, DashText.Font)) return;
+        _textStyle = (DashText.ScalePercent, DashText.Font);
+        var anchor = ActiveControl is { } active && _content.Contains(active) ? active : null;
+        int before = anchor?.PointToScreen(Point.Empty).Y ?? 0;
+        SuspendLayout();
+        Font = DashText.Points(BodyPoints);
+        void Headings(Control parent)
+        {
+            foreach (Control c in parent.Controls)
+            {
+                if (c is Label { Name: SectionName }) c.Font = DashText.Points(SectionPoints, strong: true);
+                else if (c is Label { Name: TitleName }) c.Font = DashText.Points(TitlePoints, strong: true);
+                Headings(c);
+            }
+        }
+        Headings(this);
+        FitText(this);
+        ResumeLayout(true);
+        if (_pages.TryGetValue(CurrentPage, out var page))
+        {
+            Stretch(page);
+            page.PerformLayout();
+            if (anchor != null)
+                page.AutoScrollPosition = new Point(0, Math.Max(0, -page.AutoScrollPosition.Y + anchor.PointToScreen(Point.Empty).Y - before));
+        }
+        Invalidate(invalidateChildren: true);
+    }
+
     // ---- Page plumbing ----------------------------------------------------------------------
 
     void AddPage(string key, string title, string glyph, Action<FlowLayoutPanel> build)
@@ -357,7 +424,8 @@ sealed class SettingsForm : Form
         {
             Text = title,
             AutoSize = true,
-            Font = new Font("Segoe UI Semibold", 20f),
+            Name = TitleName,
+            Font = DashText.Points(TitlePoints, strong: true),
             ForeColor = Theme.Text,
             Margin = new Padding(0, 0, 0, 18),
         });
@@ -435,6 +503,8 @@ sealed class SettingsForm : Form
         _s.Save();
         _host.SettingsChanged();
         foreach (var c in _live) c.Invalidate();
+        // After this click: the control that was used is one of those that change size.
+        if (IsHandleCreated && _textStyle != (DashText.ScalePercent, DashText.Font)) BeginInvoke(ApplyTextStyle);
     }
 
     // ---- Factories --------------------------------------------------------------------------
@@ -443,7 +513,8 @@ sealed class SettingsForm : Form
     {
         Text = text,
         AutoSize = true,
-        Font = new Font("Segoe UI Semibold", 10.5f),
+        Name = SectionName,
+        Font = DashText.Points(SectionPoints, strong: true),
         ForeColor = Theme.Text,
         Margin = new Padding(0, 18, 0, 8),
     };
@@ -589,6 +660,7 @@ sealed class SettingsForm : Form
             _live.RemoveAll(c => c.IsDisposed);
             BuildPanelBody(page);
             page.ResumeLayout();
+            FitText(page);
             Stretch(page);
         });
     }
@@ -951,6 +1023,7 @@ sealed class SettingsForm : Form
             host.Controls.Add(card);
         }
         host.ResumeLayout();
+        FitText(host);
         if (host.Parent is FlowLayoutPanel page) Stretch(page);
     }
 
@@ -1180,6 +1253,7 @@ sealed class SettingsForm : Form
         if (_s.AlertRules.Count == 0)
             host.Controls.Add(Hint("No alerts yet."));
         host.ResumeLayout();
+        FitText(host);
         if (host.Parent is FlowLayoutPanel page) Stretch(page);
         UpdateAlertHistory();
     }
@@ -1245,14 +1319,14 @@ sealed class SettingsForm : Form
         }
         p.Controls.Add(row);
 
-        p.Controls.Add(Section("Dashboard and hover card text"));
-        p.Controls.Add(new Card("Text size", "Rows, tiles and columns grow with the text. The taskbar strip has its own size, on the Taskbar page.",
+        p.Controls.Add(Section("Text"));
+        p.Controls.Add(new Card("Text size", "On the dashboard, the hover cards and in this window. Changes the text alone, not the tiles, graphs or icons. The taskbar strip has its own size, on the Taskbar page.",
                                 Combo(DashText.Scales.Select(s => s == 100 ? "100% (normal)" : s + "%").ToArray(),
                                       Math.Max(0, Array.IndexOf(DashText.Scales, _s.DashboardTextScale)), 160, i => _s.DashboardTextScale = DashText.Scales[i]), "\uE8E9"));
-        p.Controls.Add(new Card("Font", "Any font installed on this PC.", DashboardFontSetting(), "\uE8D2"));
-        p.Controls.Add(new Card("Main text colour", "Values and headings. Temperatures still turn amber and red when hot. A colour that can't be read on the current theme is ignored.",
+        p.Controls.Add(new Card("Font", "Any font installed on this PC, for the same places.", DashboardFontSetting(), "\uE8D2"));
+        p.Controls.Add(new Card("Main text colour", "Values and headings on the dashboard and hover cards. Temperatures still turn amber and red when hot. A colour that can't be read on the current theme is ignored.",
                                 ColorSetting(_s.DashboardTextColor, () => Theme.Text, c => _s.DashboardTextColor = c), "\uE8D3"));
-        p.Controls.Add(new Card("Secondary text colour", "Labels, captions and sensor names. Pick a brighter one if they are hard to read.",
+        p.Controls.Add(new Card("Secondary text colour", "Labels, captions and sensor names on the dashboard and hover cards. Pick a brighter one if they are hard to read.",
                                 ColorSetting(_s.DashboardDimTextColor, () => Theme.TextDim, c => _s.DashboardDimTextColor = c), "\uE8D3"));
 
         p.Controls.Add(Section("Units"));

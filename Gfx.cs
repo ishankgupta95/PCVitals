@@ -8,7 +8,7 @@ sealed class UiFonts
     const string DefaultFamily = "Segoe UI";
     static readonly Dictionary<(int Dpi, string Family), UiFonts> Cache = new();
 
-    public required Font Title, Sub, Big, Mid, Body, BodyBold, Small, Label, Icon, Heading, IconLarge;
+    public required Font Title, Sub, Big, Mid, Body, BodyBold, Small, Label, Icon, Heading, IconLarge, Caption;
 
     /// <param name="family">Null, or a family that isn't installed: the app's own font.</param>
     public static UiFonts For(int dpi, string? family = null)
@@ -33,9 +33,26 @@ sealed class UiFonts
             Icon = Px(IconFamily, 14),
             Heading = Px(strong, 21, strongStyle),
             IconLarge = Px(IconFamily, 18),
+            Caption = Px(IconFamily, 10),
         };
         Cache[(dpi, family)] = f;
         return f;
+    }
+
+    /// <summary>The same faces in points, for standard controls.</summary>
+    public static Font Points(string? family, float points, bool strong)
+    {
+        if (family == null || !Installed(family)) family = DefaultFamily;
+        if (!strong) return CreatePoints(family, points, FontStyle.Regular);
+        return Installed(family + " Semibold") ? CreatePoints(family + " Semibold", points, FontStyle.Regular) : CreatePoints(family, points, FontStyle.Bold);
+    }
+
+    static Font CreatePoints(string family, float points, FontStyle style)
+    {
+        foreach (var s in new[] { style, FontStyle.Regular, FontStyle.Bold, FontStyle.Italic })
+            try { return new Font(family, points, s); }
+            catch (ArgumentException) { }
+        return new Font(DefaultFamily, points, style);
     }
 
     /// <summary>Windows 11's icon font, or Windows 10's, which has the same icons at the same codes.</summary>
@@ -83,6 +100,22 @@ static class Gfx
         using var path = RoundedPath(r, radius);
         using var brush = new SolidBrush(color);
         g.FillPath(brush, path);
+    }
+
+    /// <summary>The app's logo: a pulse line on a blue to violet tile.</summary>
+    public static void Logo(Graphics g, Rectangle r)
+    {
+        var smoothing = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float s = r.Width;
+        using (var path = RoundedPath(r, Math.Max(2, r.Width / 5)))
+        using (var bg = new LinearGradientBrush(r, Color.FromArgb(70, 140, 255), Color.FromArgb(120, 80, 240), 45f))
+            g.FillPath(bg, path);
+        var pts = new[] { (0.16f, 0.56f), (0.36f, 0.56f), (0.45f, 0.30f), (0.58f, 0.76f), (0.67f, 0.52f), (0.84f, 0.52f) }
+            .Select(p => new PointF(r.Left + s * p.Item1, r.Top + s * p.Item2)).ToArray();
+        using (var pen = new Pen(Color.White, Math.Max(1.5f, s / 12)) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
+            g.DrawLines(pen, pts);
+        g.SmoothingMode = smoothing;
     }
 
     public static GraphicsPath RoundedPath(Rectangle r, int radius, bool roundBottom = true)

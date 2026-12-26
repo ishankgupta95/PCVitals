@@ -14,6 +14,31 @@ sealed class GpuProcessUsage : IDisposable
 
     IntPtr _query, _counter;
     bool _failed;
+    Task<(IntPtr Query, IntPtr Counter)>? _opening;
+
+    /// <summary>Opens the counters and takes the first sample (rates need two); zeros if that isn't possible.</summary>
+    static (IntPtr, IntPtr) Open()
+    {
+        long started = Environment.TickCount64;
+        var query = IntPtr.Zero;
+        try
+        {
+            if (PdhOpenQuery(null, IntPtr.Zero, out query) == 0 &&
+                PdhAddEnglishCounter(query, @"\GPU Engine(*)\Utilization Percentage", IntPtr.Zero, out var counter) == 0)
+            {
+                PdhCollectQueryData(query);
+                return (query, counter);
+            }
+            if (query != IntPtr.Zero) PdhCloseQuery(query);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
+        finally
+        {
+            if (Environment.TickCount64 - started >= 3000)
+                HardwareService.LogOnce("slow:pdh", $"Slow: opening Windows' GPU counters took {(Environment.TickCount64 - started) / 1000.0:0.0} s.");
+        }
+        return default;
+    }
 
     /// <summary>pid → GPU % (0–100). Empty on the first call (rates need two samples) or if unavailable.</summary>
     public Dictionary<int, float> Sample()
@@ -24,13 +49,13 @@ sealed class GpuProcessUsage : IDisposable
         {
             if (_query == IntPtr.Zero)
             {
-                if (PdhOpenQuery(null, IntPtr.Zero, out _query) != 0 ||
-                    PdhAddEnglishCounter(_query, @"\GPU Engine(*)\Utilization Percentage", IntPtr.Zero, out _counter) != 0)
-                {
-                    Fail();
-                    return result;
-                }
-                PdhCollectQueryData(_query);
+                // Opening makes Windows load every program's performance counters: half a second on a quick PC and far
+                // longer on others, so the window doesn't wait for it.
+                _opening ??= Task.Run(Open);
+                if (!_opening.IsCompleted) return result;
+                (_query, _counter) = _opening.Result;
+                _opening = null;
+                if (_query == IntPtr.Zero) _failed = true;
                 return result;
             }
             if (PdhCollectQueryData(_query) != 0) return result;
@@ -95,6 +120,8 @@ sealed class GpuProcessUsage : IDisposable
     {
         if (_query != IntPtr.Zero) PdhCloseQuery(_query);
         _query = _counter = IntPtr.Zero;
+        _opening?.ContinueWith(t => { if (t.Result.Query != IntPtr.Zero) PdhCloseQuery(t.Result.Query); }, TaskScheduler.Default);
+        _opening = null;
     }
 
     [DllImport("pdh.dll", CharSet = CharSet.Unicode)]

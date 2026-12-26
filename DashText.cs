@@ -1,9 +1,10 @@
 namespace PCVitals;
 
 /// <summary>
-/// The user's text size, font and colours for the dashboard and hover cards (Settings → Appearance).
-/// Size works by laying the whole surface out at a higher DPI, so rows, tiles and columns grow with
-/// the text and nothing is cut off. Everything defaults to the theme.
+/// The user's text size and font for the dashboard, hover cards and settings window, and
+/// the colours of the first two (Settings → Appearance).
+/// The size changes the text alone: tiles, graphs, icons and spacing stay as they are, and a row or
+/// column only grows once larger text no longer fits in it. Everything defaults to the theme.
 /// </summary>
 static class DashText
 {
@@ -26,10 +27,18 @@ static class DashText
         _dim = PanelColor.Parse(s.DashboardDimTextColor);
     }
 
-    /// <summary>The DPI to lay out and draw at on a display with <paramref name="dpi"/>.</summary>
-    public static int Dpi(int dpi) => (int)Math.Round(dpi * ScalePercent / 100.0);
+    /// <summary>The text's fonts on a display with <paramref name="dpi"/>. Only text follows the text size: see <see cref="Fit"/>.</summary>
+    public static UiFonts Fonts(int dpi, int? percent = null) => UiFonts.For((int)Math.Round(dpi * (percent ?? ScalePercent) / 100.0), Font);
 
-    public static UiFonts Fonts(int displayDpi) => UiFonts.For(Dpi(displayDpi), Font);
+    /// <summary>For standard controls: <paramref name="points"/> at 100%, in the chosen size and font.</summary>
+    public static Font Points(float points, bool strong = false) => UiFonts.Points(Font, points * ScalePercent / 100f, strong);
+
+    /// <summary>
+    /// The size, in pixels, of something that holds text: <paramref name="box"/> as designed whatever the text size,
+    /// unless larger text (<paramref name="text"/> high or wide at 100%) no longer fits in it.
+    /// </summary>
+    public static int Fit(float box, float text, int dpi, int? percent = null) =>
+        (int)Math.Round(Math.Max(box, text * (percent ?? ScalePercent) / 100f) * dpi / 96f);
 
     /// <summary>Values and headings.</summary>
     public static Color Text => Readable(_text, Theme.Surface) ?? Theme.Text;

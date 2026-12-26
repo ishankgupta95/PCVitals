@@ -321,10 +321,10 @@ static class Program
     /// <summary>Each error once: one in a timer or a redraw would otherwise be written again every second.</summary>
     static void LogError(Exception? ex) => HardwareService.LogOnce("app:" + ex?.GetType().Name + ex?.StackTrace, ex?.ToString() ?? "unknown error");
 
-    public static readonly string LogPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PCVitals", "error.log");
+    public static string LogPath => Path.Combine(AppSettings.Dir, "error.log");
 
     /// <summary>What was in the log before it was last started afresh.</summary>
-    public static readonly string OldLogPath = Path.ChangeExtension(LogPath, ".old.log");
+    public static string OldLogPath => Path.ChangeExtension(LogPath, ".old.log");
     const long MaxLog = 1 << 20;
 
     public static void Log(string message)
@@ -841,7 +841,7 @@ static class Program
         {
             Theme.Apply(mode);
             settings.DashboardPage = page;
-            using var view = new DashboardView(settings, IsAdmin()) { MachineLabel = "My PC", Shutdown = () => ShutdownReport.Clean, HistoryProvider = hw.GetHistory };
+            using var view = new DashboardView(settings, IsAdmin()) { TitleBar = new TitleBarState(), MachineLabel = "My PC", Shutdown = () => ShutdownReport.Clean, HistoryProvider = hw.GetHistory };
             view.SampleProcessesNow();
             Thread.Sleep(1000);
             view.SampleProcessesNow();
@@ -863,7 +863,7 @@ static class Program
         {
             Theme.Apply(ThemeMode.Dark);
             settings.DashboardPage = page;
-            using var view = new DashboardView(settings, IsAdmin()) { MachineLabel = "My PC", HistoryProvider = hw.GetHistory, Shutdown = () => ShutdownReport.Clean };
+            using var view = new DashboardView(settings, IsAdmin()) { TitleBar = new TitleBarState(), MachineLabel = "My PC", HistoryProvider = hw.GetHistory, Shutdown = () => ShutdownReport.Clean };
             view.SampleProcessesNow();
             view.Size = new Size(1500 * view.DeviceDpi / 96, 1500 * view.DeviceDpi / 96);
             view.SetSnapshot(hw.UpdateOnce());
@@ -905,7 +905,7 @@ static class Program
             settings.DashboardPage = "cpu";
             settings.GraphSeconds = 7 * 86400;
             var week = archive.Load(DateTime.Now.AddDays(-7), DateTime.Now, 5);
-            using var view = new DashboardView(settings, IsAdmin()) { MachineLabel = "My PC", Shutdown = () => ShutdownReport.Clean, HistoryProvider = hw.GetHistory, LongHistoryProvider = _ => week };
+            using var view = new DashboardView(settings, IsAdmin()) { TitleBar = new TitleBarState(), MachineLabel = "My PC", Shutdown = () => ShutdownReport.Clean, HistoryProvider = hw.GetHistory, LongHistoryProvider = _ => week };
             int w = (int)(920 * view.DeviceDpi / 96f), h = (int)(740 * view.DeviceDpi / 96f);
             view.Size = new Size(w, h);
             view.SetSnapshot(snap);
@@ -1030,6 +1030,9 @@ static class Program
                 g.DrawImage(full, new Rectangle(0, 0, client.Width, client.Height),
                             new Rectangle(origin.X - form.Left, origin.Y - form.Top, client.Width, client.Height), GraphicsUnit.Pixel);
             }
+            // That frame lands on the title bar; draw the row itself again.
+            var strip = form.Controls.OfType<TitleStrip>().Single();
+            strip.DrawToBitmap(bmp, strip.Bounds);
             bmp.Save(Path.Combine(dir, file), ImageFormat.Png);
             if (page is "general" or "about")
             {

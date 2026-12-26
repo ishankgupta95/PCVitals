@@ -106,6 +106,9 @@ every detail, so [suggestions](../../issues/new/choose) are welcome.
   can be added from its menu in the dashboard ("Add to the desktop panel").
 
 ### Dashboard
+- **One slim top row**: the app's name, the PC's name and uptime, Settings and the window buttons share a single row that is
+  also the title bar, as in Windows 11's own apps (the Settings window has it too). Drag it to move the window,
+  double-click it to maximise, and hover the maximise button for Windows 11's snap layouts.
 - **Device rail** with live thumbnails (CPU, each GPU, memory, each drive,
   network, motherboard, battery/PSU when present). Click a taskbar item to jump straight to its page.
 - **Big history graph** for 1, 5 or 15 minutes, 1 or 24 hours (one-minute averages), or 7 or 30 days (saved
@@ -131,7 +134,8 @@ every detail, so [suggestions](../../issues/new/choose) are welcome.
   graph.
 - **Keyboard and screen reader friendly**: Tab / Shift+Tab move through everything clickable, Enter activates,
   and every control has a name for screen readers (in Settings too).
-- **Every sensor** LibreHardwareMonitor can read, with min, session average and max. Noisy ones (per-engine D3D
+- **Every sensor** LibreHardwareMonitor can read, with min, session average and max (also for PCIe
+  traffic, GPU power, Wi-Fi signal and free space, which PC Vitals adds itself). Noisy ones (per-engine D3D
   load, power-connector pins, memory timings) stay hidden until you ask for them.
 - **Sensor options**: click or right-click any sensor (or press the menu key) to favourite it, rename it (the new
   name is used everywhere), hide it, show it on the taskbar, or reset its min, max and average.
@@ -154,8 +158,9 @@ Sidebar navigation and setting cards, with a live preview of the taskbar strip a
 | ![Taskbar settings](docs/settings-taskbar.png) | ![Appearance settings](docs/settings-appearance.png) |
 
 - **Themes**: System (follows Windows), Light, Dark, and AMOLED black.
-- **Dashboard and hover card text**: size (90 to 200 %; rows, tiles and columns grow with it), any installed font,
-  and your own colours for the main text and for labels and captions. A colour that couldn't be read on the current
+- **Text** on the dashboard, the hover cards and in the settings window: size (90 to 200 %; only the text changes: tiles, graphs, icons and spacing
+  stay as they are, and a row or column grows only when larger text no longer fits in it), any installed font,
+  and your own colours for the dashboard's main text and for its labels and captions. A colour that couldn't be read on the current
   theme falls back to the theme's own.
 - **Temperature unit**: °C or °F.
 - **Alerts on any sensor**: when a reading stays above or below your limit for a while (CPU or GPU temperature,
@@ -307,6 +312,12 @@ How it stays light:
   powered down isn't woken. Read and write rates still update every refresh, from counters Windows keeps in memory.
 - **Demand-driven polling**: SSD SMART data, DIMM SPD (over SMBus), the motherboard sensor chip and the
   non-primary GPU are read every 3–30 s unless something on screen needs them every second.
+- **The first reading comes first**: even with the dashboard open from the start, its extras (every device in full, the
+  NVIDIA helper, per-app GPU use) wait until after the first reading, and the poller runs at full speed until the
+  hardware is found. Windows' per-app GPU counters, which took half a second to open on the PC above, open in the
+  background. The log notes when the first reading came and anything that took over 3 seconds; the dashboard shows it too.
+- **Memory modules in the background**: asking them for their name, temperature and timings can take over 2 seconds, so
+  their cards appear a moment after the first reading. Memory use itself is there from the start.
 - **Deferred discovery**: drives, USB/HID controllers, PSUs and batteries are probed after the first reading,
   so the taskbar fills in sooner.
 - **Draw only on change**: the strip and tray icons re-render only when what they show changes.
@@ -396,6 +407,7 @@ the text from Settings → About → Copy diagnostics.
 | `Away.cs` | Pause when away: the locked / display-off state and the hidden window that hears about it from Windows |
 | `GpuSurface.cs` / `GpuPanelRenderer.cs` | The panel's GPU path: Direct2D + DirectComposition surface, the animating renderer and its render thread |
 | `DashboardForm.cs` / `DashboardView.cs` | The dashboard window (owner-drawn) |
+| `TitleBar.cs` | The title bar the dashboard and Settings draw themselves |
 | `SettingsForm.cs` / `SettingsControls.cs` | Settings window and its toggle, card, dropdown and preview controls |
 | `SensorDialogs.cs` | The sensor picker and the rename prompt |
 | `HistoryDialogs.cs` | The history export dialog |

@@ -63,10 +63,11 @@ public sealed class SensorPref
 public sealed class AppSettings
 {
     internal const int CurrentVersion = 5;
-    static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PCVitals");
-    static readonly string FilePath = Path.Combine(Dir, "settings.json");
+    /// <summary>Where settings and logs live. The tests use a folder of their own, so they never touch the user's.</summary>
+    internal static string Dir { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PCVitals");
+    static string FilePath => Path.Combine(Dir, "settings.json");
     /// <summary>The settings as they were before the last reset or restore.</summary>
-    internal static readonly string BeforeResetPath = Path.Combine(Dir, "settings.before-reset.json");
+    internal static string BeforeResetPath => Path.Combine(Dir, "settings.before-reset.json");
     internal static readonly JsonSerializerOptions Json = new() { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
 
     /// <summary>0 when missing from the file, i.e. a v1 settings file.</summary>

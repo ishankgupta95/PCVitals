@@ -5,7 +5,7 @@ namespace PCVitals.Tests;
 /// <summary>Searching the settings window finds settings by their words, synonyms and choices.</summary>
 public sealed class SettingsSearchTests
 {
-    sealed class Host : ISettingsHost
+    internal sealed class Host : ISettingsHost
     {
         public AppSettings Settings { get; } = AppSettings.CreateDefault();
         public bool IsAdmin => false;

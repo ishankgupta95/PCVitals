@@ -111,6 +111,7 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         {
             if (_exiting || _widget.IsDisposed) return;
             NoticeSlowStart();
+            if (_hw.Latest == null && Environment.TickCount64 - _startedAt > 3000) _dash.ShowWaitingFor(_hw.Stage);
             CheckForUpdatesIfDue();
             _placementTimer.Interval = _widget.CheckPlacement() ? 150 : 1000;
             foreach (var extra in _extraWidgets.Values) extra.CheckPlacement();
@@ -127,7 +128,6 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         if (_isAdmin)
         {
             if (_settings.LoadProblem == null) AdminApprovals.Tidy(_settings.AlertRules);
-            Task.Run(Autostart.Repair);
         }
 
         Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
@@ -535,6 +535,8 @@ sealed class TrayContext : ApplicationContext, ISettingsHost
         if (_snapshots == 3)
         {
             LogHeapAfterDiscovery();
+            // Copies and checks files: after the sensors are up, so it doesn't compete with them.
+            if (_isAdmin) Task.Run(Autostart.Repair);
             Native.TrimWorkingSet();
         }
     }
